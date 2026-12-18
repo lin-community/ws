@@ -1,0 +1,795 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.http
+import std.rand
+import std.testing
+
+@Test
+fun TestSha1FipsVectors(t: ^testing.Test) {
+	t.Equal(Sha1Hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+	t.Equal(Sha1Hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+	// 55 bytes: exact max single-block SHA-1 message
+	let msg55 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456"
+	t.Equal(msg55.Len(), 55)
+	t.Equal(Sha1Hex(msg55), "accfa188bccab15065e9feaf805d00217e958ec0")
+	// 56 bytes: FIPS 180-4 official 448-bit 2-block vector
+	t.Equal(Sha1Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+	// 64 bytes: exact block-size boundary (requires 2 SHA-1 blocks)
+	t.Equal(Sha1Hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "ce4303f6b22257d9c9cf314ef1dee4707c6e1c13")
+	// 112 bytes: FIPS 180-4 official 896-bit multi-block vector
+	t.Equal(Sha1Hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"), "a49b2446a02c645bf419f995b67091253a04a259")
+}
+
+@Test
+fun TestRfc6455AcceptKeyAndClientKeyGeneration(t: ^testing.Test) {
+	// Official RFC 6455 §1.3 / §4.2.2 vector
+	let accept = match ComputeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+	// Leading/trailing OWS stripped per RFC 6455 §4.2.2
+	let trimmed = match ComputeAcceptKey("  dGhlIHNhbXBsZSBub25jZQ== \t") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(trimmed, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+	// Reject malformed nonces: wrong byte length, invalid Base64, non-canonical padding bits
+	if let .Ok(_) = ComputeAcceptKey("aGVsbG8=") {
+		t.Fail("expected error for 5-byte Base64 key")
+	}
+	if let .Ok(_) = ComputeAcceptKey("not-valid-base64-key!!!!") {
+		t.Fail("expected error for invalid Base64 characters")
+	}
+	if let .Ok(_) = ComputeAcceptKey("dGhlIHNhbXBsZSBub25jZR==") {
+		t.Fail("expected error for non-canonical Base64 padding bits")
+	}
+
+	// Deterministic client key generation
+	var rng = rand.Rng.Seed(42 as U64)
+	let k1 = GenerateClientKey(var rng)
+	let k2 = GenerateClientKey(var rng)
+	t.Equal(k1.Len(), 24)
+	t.Equal(k2.Len(), 24)
+	t.NotEqual(k1, k2)
+	if let .Err(e) = ComputeAcceptKey(k1) {
+		t.Fail("generated client key k1 failed validation: " + e)
+	}
+	if let .Err(e) = ComputeAcceptKey(k2) {
+		t.Fail("generated client key k2 failed validation: " + e)
+	}
+}
+
+@Test
+fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
+	let key = "dGhlIHNhbXBsZSBub25jZQ=="
+	let extra: Map[String, String] = [:]
+	extra.Set("Origin", "https://chat.example.com")
+	extra.Set("X-Trace-Id", "trace-123\r\nInjected: bad")
+	// Reserved header in extraHeaders must be ignored so handshake cannot be corrupted
+	extra.Set("Sec-WebSocket-Version", "999")
+
+	let rawReq = BuildClientHandshake("chat.example.com:8080", "/rooms/general?lang=lin", key, "chat.v1", extra)
+	t.Assert(rawReq.StartsWith("GET /rooms/general?lang=lin HTTP/1.1\r\n"), "request line mismatch")
+	t.Assert(rawReq.Contains("Sec-WebSocket-Version: 13\r\n"), "must enforce version 13")
+	t.Assert(!rawReq.Contains("\r\nInjected:"), "CRLF header injection must be sanitized")
+
+	let parsedReq = match http.ParseRequest(rawReq) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			http.Request{
+				method: ""
+				path: ""
+				headers: [:]
+				body: ""
+			}
+		}
+	}
+	t.Equal(parsedReq.method, "GET")
+	t.Equal(parsedReq.path, "/rooms/general?lang=lin")
+
+	let rawResp = match UpgradeRequestWithProtocol(parsedReq, "chat.v1") {
+		.Ok(resp) => resp
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Assert(rawResp.StartsWith("HTTP/1.1 101 Switching Protocols\r\n"), "expected 101 status line")
+
+	let respHeaders = match ValidateServerHandshake(rawResp, key) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			let empty: Map[String, String] = [:]
+			empty
+		}
+	}
+	t.Equal(respHeaders.GetOr("upgrade", ""), "websocket")
+	t.Equal(respHeaders.GetOr("sec-websocket-accept", ""), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+	t.Equal(respHeaders.GetOr("sec-websocket-protocol", ""), "chat.v1")
+}
+
+@Test
+fun TestHandshakeRejectionCases(t: ^testing.Test) {
+	let key = "dGhlIHNhbXBsZSBub25jZQ=="
+	let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+	// Server UpgradeRequest rejections
+	let baseHdrs: Map[String, String] = [:]
+	baseHdrs.Set("Upgrade", "WebSocket")
+	baseHdrs.Set("Connection", "keep-alive, Upgrade")
+	baseHdrs.Set("Sec-WebSocket-Version", "13")
+	baseHdrs.Set("Sec-WebSocket-Key", key)
+
+	// Valid multi-token Connection + mixed-case Upgrade succeeds
+	let validReq = http.Request{
+		method: "GET"
+		path: "/ws"
+		headers: baseHdrs
+		body: ""
+	}
+	if let .Err(e) = UpgradeRequest(validReq) {
+		t.Fail("expected valid upgrade to succeed: " + e)
+	}
+
+	// Wrong HTTP method
+	let postReq = http.Request{
+		method: "POST"
+		path: "/ws"
+		headers: baseHdrs
+		body: ""
+	}
+	if let .Ok(_) = UpgradeRequest(postReq) {
+		t.Fail("expected POST upgrade request to fail")
+	}
+
+	// Wrong Upgrade target
+	let badUpgradeHdrs: Map[String, String] = [:]
+	badUpgradeHdrs.Set("Upgrade", "h2c")
+	badUpgradeHdrs.Set("Connection", "Upgrade")
+	badUpgradeHdrs.Set("Sec-WebSocket-Version", "13")
+	badUpgradeHdrs.Set("Sec-WebSocket-Key", key)
+	if let .Ok(_) = UpgradeRequest(http.Request{
+		method: "GET"
+		path: "/ws"
+		headers: badUpgradeHdrs
+		body: ""
+	}) {
+		t.Fail("expected h2c Upgrade to fail")
+	}
+
+	// Missing Upgrade token in Connection
+	let badConnHdrs: Map[String, String] = [:]
+	badConnHdrs.Set("Upgrade", "websocket")
+	badConnHdrs.Set("Connection", "keep-alive")
+	badConnHdrs.Set("Sec-WebSocket-Version", "13")
+	badConnHdrs.Set("Sec-WebSocket-Key", key)
+	if let .Ok(_) = UpgradeRequest(http.Request{
+		method: "GET"
+		path: "/ws"
+		headers: badConnHdrs
+		body: ""
+	}) {
+		t.Fail("expected missing Connection: Upgrade token to fail")
+	}
+
+	// Unsupported Sec-WebSocket-Version
+	let badVerHdrs: Map[String, String] = [:]
+	badVerHdrs.Set("Upgrade", "websocket")
+	badVerHdrs.Set("Connection", "Upgrade")
+	badVerHdrs.Set("Sec-WebSocket-Version", "8")
+	badVerHdrs.Set("Sec-WebSocket-Key", key)
+	if let .Ok(_) = UpgradeRequest(http.Request{
+		method: "GET"
+		path: "/ws"
+		headers: badVerHdrs
+		body: ""
+	}) {
+		t.Fail("expected Sec-WebSocket-Version: 8 to fail")
+	}
+
+	// Client ValidateServerHandshake rejections
+	let resp200 = "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if let .Ok(_) = ValidateServerHandshake(resp200, key) {
+		t.Fail("expected HTTP 200 response to fail handshake validation")
+	}
+
+	let resp1010 = "HTTP/1.1 1010 Custom\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+	if let .Ok(_) = ValidateServerHandshake(resp1010, key) {
+		t.Fail("expected HTTP 1010 status to fail handshake validation")
+	}
+
+	let respBadAccept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+	if let .Ok(_) = ValidateServerHandshake(respBadAccept, key) {
+		t.Fail("expected mismatched Sec-WebSocket-Accept to fail")
+	}
+
+	let respNoTerm = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n"
+	if let .Ok(_) = ValidateServerHandshake(respNoTerm, key) {
+		t.Fail("expected unterminated HTTP headers to fail")
+	}
+}
+
+@Test
+fun TestRfc6455Section57MaskedHelloVector(t: ^testing.Test) {
+	// RFC 6455 §5.7: A single-frame masked text message "Hello"
+	var maskKey = Array[U8, 4].Zero()
+	maskKey[0] = 0x37 as U8
+	maskKey[1] = 0xFA as U8
+	maskKey[2] = 0x21 as U8
+	maskKey[3] = 0x3D as U8
+
+	let frame = Frame.TextMasked("Hello", maskKey)
+	let encoded = match EncodeFrame(frame) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+
+	let expected: List[U8] = [0x81 as U8, 0x85 as U8, 0x37 as U8, 0xFA as U8, 0x21 as U8, 0x3D as U8, 0x7F as U8, 0x9F as U8, 0x4D as U8, 0x51 as U8, 0x58 as U8]
+	t.Equal(encoded.Len(), expected.Len())
+	var i = 0
+	for i < expected.Len() {
+		t.Equal(encoded[i], expected[i])
+		i += 1
+	}
+
+	// Decode back with requireMasked = true
+	let decodedOpt: ?struct(Frame, I64) = match DecodeFrame(expected, true, 1024) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			Option[struct(Frame, I64)].None
+		}
+	}
+	match decodedOpt {
+		.Some(pair) => {
+			let f = pair.0
+			let consumed = pair.1
+			t.Equal(consumed, 11)
+			t.Assert(f.fin, "expected FIN=true")
+			t.Equal(f.opcode.ToByte(), 0x1 as U8)
+			t.Assert(f.masked, "expected masked=true")
+			t.Equal(f.maskKey[0], 0x37 as U8)
+			t.Equal(f.maskKey[1], 0xFA as U8)
+			t.Equal(f.maskKey[2], 0x21 as U8)
+			t.Equal(f.maskKey[3], 0x3D as U8)
+			t.Equal(BytesToString(f.payload), "Hello")
+		}
+		.None => t.Fail("expected complete decoded frame")
+	}
+}
+
+@Test
+fun TestPayloadLengths7Bit16BitAnd64Bit(t: ^testing.Test) {
+	var maskKey = Array[U8, 4].Zero()
+	maskKey[0] = 0xAA as U8
+	maskKey[1] = 0x55 as U8
+	maskKey[2] = 0x12 as U8
+	maskKey[3] = 0x34 as U8
+
+	// Test 0B, 125B (max 7-bit), 126B (min 16-bit), 65535B (max 16-bit), 65536B (min 64-bit `127`)
+	let sizes: List[I64] = [0, 125, 126, 1024, 65535, 65536]
+	var si = 0
+	for si < sizes.Len() {
+		let sz = sizes[si]
+		let payload: List[U8] = []
+		var k = 0
+		for k < sz {
+			payload.Push((k * 31 + 7 & 0xFF) as U8)
+			k += 1
+		}
+
+		// 1) Server unmasked frame
+		let srvFrame = Frame.Binary(payload)
+		let srvWire = match EncodeFrame(srvFrame) {
+			.Ok(w) => w
+			.Err(e) => {
+				t.Fail(e)
+				let empty: List[U8] = []
+				empty
+			}
+		}
+		let expectedHeaderLen = if sz < 126 {
+			2
+		} else if sz <= 65535 {
+			4
+		} else {
+			10
+		}
+		t.Equal(srvWire.Len(), expectedHeaderLen + sz)
+		if sz == 126 {
+			t.Equal(srvWire[1] & 0x7F as U8, 126 as U8)
+		}
+		if sz == 65536 {
+			t.Equal(srvWire[1] & 0x7F as U8, 127 as U8)
+		}
+
+		match DecodeFrame(srvWire, false, 131072) {
+			.Ok(.Some(pair)) => {
+				t.Equal(pair.1, expectedHeaderLen + sz)
+				t.Equal(pair.0.payload.Len(), sz)
+				if sz > 0 {
+					t.Equal(pair.0.payload[0], payload[0])
+					t.Equal(pair.0.payload[sz - 1], payload[sz - 1])
+				}
+			}
+			_ => t.Fail("failed to decode unmasked frame of size " + I64ToString(sz))
+		}
+
+		// 2) Client masked frame
+		let cliFrame = Frame.BinaryMasked(payload, maskKey)
+		let cliWire = match EncodeFrame(cliFrame) {
+			.Ok(w) => w
+			.Err(e) => {
+				t.Fail(e)
+				let empty: List[U8] = []
+				empty
+			}
+		}
+		t.Equal(cliWire.Len(), expectedHeaderLen + 4 + sz)
+
+		match DecodeFrame(cliWire, true, 131072) {
+			.Ok(.Some(pair)) => {
+				t.Equal(pair.1, expectedHeaderLen + 4 + sz)
+				t.Equal(pair.0.payload.Len(), sz)
+				if sz > 0 {
+					t.Equal(pair.0.payload[0], payload[0])
+					t.Equal(pair.0.payload[sz / 2], payload[sz / 2])
+					t.Equal(pair.0.payload[sz - 1], payload[sz - 1])
+				}
+			}
+			_ => t.Fail("failed to decode masked frame of size " + I64ToString(sz))
+		}
+		si += 1
+	}
+}
+
+@Test
+fun TestIncrementalPartialBufferAndConcatenatedDecode(t: ^testing.Test) {
+	// Build 3 back-to-back server frames: 130-byte 16-bit Text + Ping + Close(1000, "ok")
+	let longText = "ABCD".Repeat(33) // 132 bytes (uses 16-bit extended length 126)
+	let f1 = Frame.Text(longText)
+	let f2 = Frame.Ping(StringToBytes("ping!"))
+	let f3 = match Frame.Close(CloseCode.NORMAL_CLOSURE, "ok") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e)
+			Frame.EmptyClose()
+		}
+	}
+
+	let w1: List[U8] = match EncodeFrame(f1) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+	let w2: List[U8] = match EncodeFrame(f2) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+	let w3: List[U8] = match EncodeFrame(f3) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+
+	// Feed w1 byte-by-byte: must return .Ok(.None) on every prefix before w1.Len()
+	let partial: List[U8] = []
+	var i = 0
+	for i < w1.Len() - 1 {
+		partial.Push(w1[i])
+		match DecodeFrame(partial, false, 4096) {
+			.Ok(.None) => {}
+			.Ok(.Some(_)) => t.Fail("prematurely decoded incomplete frame at byte " + I64ToString(i))
+			.Err(e) => t.Fail("unexpected error on partial prefix: " + e)
+		}
+		i += 1
+	}
+
+	// Now push last byte of w1 plus all of w2 and w3 into one concatenated stream
+	partial.Push(w1[w1.Len() - 1])
+	var j = 0
+	for j < w2.Len() {
+		partial.Push(w2[j])
+		j += 1
+	}
+	var k = 0
+	for k < w3.Len() {
+		partial.Push(w3[k])
+		k += 1
+	}
+
+	// Decode all 3 frames sequentially from the shared stream buffer
+	var cursor = 0
+	let decodedFrames: List[Frame] = []
+	for cursor < partial.Len() {
+		let rem: List[U8] = []
+		var idx = cursor
+		for idx < partial.Len() {
+			rem.Push(partial[idx])
+			idx += 1
+		}
+		match DecodeFrame(rem, false, 4096) {
+			.Ok(.Some(pair)) => {
+				decodedFrames.Push(pair.0)
+				cursor += pair.1
+			}
+			_ => {
+				t.Fail("expected complete frame from concatenated stream")
+				break
+			}
+		}
+	}
+
+	t.Equal(decodedFrames.Len(), 3)
+	t.Equal(BytesToString(decodedFrames[0].payload), longText)
+	t.Equal(decodedFrames[1].opcode.ToByte(), Opcode.Ping.ToByte())
+	t.Equal(BytesToString(decodedFrames[1].payload), "ping!")
+	t.Equal(decodedFrames[2].opcode.ToByte(), Opcode.Close.ToByte())
+}
+
+@Test
+fun TestDecodeFrameProtocolViolations(t: ^testing.Test) {
+	// 1. Non-zero RSV1, RSV2, RSV3 bits
+	let rsv1: List[U8] = [0xC1 as U8, 0x00 as U8]
+	let rsv2: List[U8] = [0xA1 as U8, 0x00 as U8]
+	let rsv3: List[U8] = [0x91 as U8, 0x00 as U8]
+	if let .Ok(_) = DecodeFrame(rsv1, false, 1024) {
+		t.Fail("expected RSV1 error")
+	}
+	if let .Ok(_) = DecodeFrame(rsv2, false, 1024) {
+		t.Fail("expected RSV2 error")
+	}
+	if let .Ok(_) = DecodeFrame(rsv3, false, 1024) {
+		t.Fail("expected RSV3 error")
+	}
+
+	// 2. Reserved opcodes (0x3, 0xB)
+	let badOpData: List[U8] = [0x83 as U8, 0x00 as U8]
+	let badOpCtrl: List[U8] = [0x8B as U8, 0x00 as U8]
+	if let .Ok(_) = DecodeFrame(badOpData, false, 1024) {
+		t.Fail("expected reserved opcode 0x3 error")
+	}
+	if let .Ok(_) = DecodeFrame(badOpCtrl, false, 1024) {
+		t.Fail("expected reserved opcode 0xB error")
+	}
+
+	// 3. Masking direction mismatch
+	let unmaskedText: List[U8] = [0x81 as U8, 0x02 as U8, b'h', b'i']
+	if let .Ok(_) = DecodeFrame(unmaskedText, true, 1024) {
+		t.Fail("expected unmasked client frame to be rejected when requireMasked=true")
+	}
+	let maskedText: List[U8] = [0x81 as U8, 0x80 as U8, 1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	if let .Ok(_) = DecodeFrame(maskedText, false, 1024) {
+		t.Fail("expected masked server frame to be rejected when requireMasked=false")
+	}
+
+	// 4. Fragmented control frame (FIN=0 on Ping 0x09) & >125B control frame (len7=126 on Ping)
+	let fragPing: List[U8] = [0x09 as U8, 0x00 as U8]
+	let hugePing: List[U8] = [0x89 as U8, 126 as U8, 0x00 as U8, 126 as U8]
+	if let .Ok(_) = DecodeFrame(fragPing, false, 1024) {
+		t.Fail("expected fragmented Ping error")
+	}
+	if let .Ok(_) = DecodeFrame(hugePing, false, 1024) {
+		t.Fail("expected >125B Ping error")
+	}
+
+	// Also verify EncodeFrame rejects >125B and fragmented control frames
+	let overPingPayload: List[U8] = []
+	var p = 0
+	for p < 126 {
+		overPingPayload.Push(b'x')
+		p += 1
+	}
+	if let .Ok(_) = EncodeFrame(Frame.New(true, .Ping, overPingPayload)) {
+		t.Fail("expected EncodeFrame to reject 126-byte Ping")
+	}
+	if let .Ok(_) = EncodeFrame(Frame.New(false, .Ping, [])) {
+		t.Fail("expected EncodeFrame to reject fragmented Ping")
+	}
+
+	// 5. Non-minimal extended payload lengths & 64-bit MSB=1 & maxPayloadBytes exceeded
+	let nonMin16: List[U8] = [0x82 as U8, 126 as U8, 0x00 as U8, 125 as U8]
+	if let .Ok(_) = DecodeFrame(nonMin16, false, 1024) {
+		t.Fail("expected non-minimal 16-bit length error")
+	}
+	let nonMin64: List[U8] = [0x82 as U8, 127 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0xFF as U8, 0xFF as U8]
+	if let .Ok(_) = DecodeFrame(nonMin64, false, 1048576) {
+		t.Fail("expected non-minimal 64-bit length error")
+	}
+	let msb64: List[U8] = [0x82 as U8, 127 as U8, 0x80 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 0 as U8, 0 as U8]
+	if let .Ok(_) = DecodeFrame(msb64, false, 1048576) {
+		t.Fail("expected 64-bit MSB=1 error")
+	}
+	let overLimit64: List[U8] = [0x82 as U8, 127 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0x01 as U8, 0 as U8, 0 as U8, 0 as U8]
+	if let .Ok(_) = DecodeFrame(overLimit64, false, 65536) {
+		t.Fail("expected maxPayloadBytes limit rejection on oversized 64-bit header")
+	}
+}
+
+@Test
+fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
+	// Empty close frame -> valid, Assembler reports 1005 (NO_STATUS_RCVD)
+	let emptyClose = Frame.EmptyClose()
+	let emptyWire: List[U8] = match EncodeFrame(emptyClose) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	match DecodeFrame(emptyWire, false, 1024) {
+		.Ok(.Some(pair)) => {
+			var asm = Assembler.New()
+			match asm.Feed(pair.0) {
+				.Ok(.Some(.Close(code, reason))) => {
+					t.Equal(code, CloseCode.NO_STATUS_RCVD)
+					t.Equal(reason, "")
+				}
+				_ => t.Fail("expected Event.Close(1005, \"\")")
+			}
+		}
+		_ => t.Fail("expected empty close frame to decode")
+	}
+
+	// Valid Close frame with reason
+	let cleanClose = match Frame.Close(CloseCode.GOING_AWAY, "shutting down") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e)
+			Frame.EmptyClose()
+		}
+	}
+	let cleanWire: List[U8] = match EncodeFrame(cleanClose) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	match DecodeFrame(cleanWire, false, 1024) {
+		.Ok(.Some(pair)) => {
+			var asm = Assembler.New()
+			match asm.Feed(pair.0) {
+				.Ok(.Some(.Close(code, reason))) => {
+					t.Equal(code, CloseCode.GOING_AWAY)
+					t.Equal(reason, "shutting down")
+				}
+				_ => t.Fail("expected Event.Close(1001, \"shutting down\")")
+			}
+		}
+		_ => t.Fail("expected valid close frame to decode")
+	}
+
+	// 1-byte Close payload MUST be rejected
+	let oneByteClose: List[U8] = [0x88 as U8, 0x01 as U8, 0x03 as U8]
+	if let .Ok(_) = DecodeFrame(oneByteClose, false, 1024) {
+		t.Fail("expected 1-byte Close payload to be rejected")
+	}
+
+	// Unroutable wire Close codes (999, 1004, 1005, 1006, 1015, 2999, 5000) MUST be rejected
+	let badCodes: List[I64] = [999, 1004, 1005, 1006, 1015, 2999, 5000]
+	var bi = 0
+	for bi < badCodes.Len() {
+		let c = badCodes[bi]
+		if let .Ok(_) = Frame.Close(c, "") {
+			t.Fail("Frame.Close should reject unroutable code " + I64ToString(c))
+		}
+		let rawClose: List[U8] = [0x88 as U8, 0x02 as U8, (c >> 8 & 0xFF) as U8, (c & 0xFF) as U8]
+		if let .Ok(_) = DecodeFrame(rawClose, false, 1024) {
+			t.Fail("DecodeFrame should reject unroutable wire close code " + I64ToString(c))
+		}
+		bi += 1
+	}
+
+	// Valid wire Close codes (1000, 1002, 1003, 1007, 1008, 1009, 1011, 3000, 4999) MUST succeed
+	let goodCodes: List[I64] = [CloseCode.NORMAL_CLOSURE, CloseCode.PROTOCOL_ERROR, CloseCode.UNSUPPORTED_DATA, CloseCode.INVALID_PAYLOAD, CloseCode.POLICY_VIOLATION, CloseCode.MESSAGE_TOO_BIG, CloseCode.INTERNAL_ERROR, 3000, 4999]
+	var gi = 0
+	for gi < goodCodes.Len() {
+		let c = goodCodes[gi]
+		t.Assert(CloseCode.IsValidWireCode(c), "expected valid wire close code " + I64ToString(c))
+		gi += 1
+	}
+
+	// Invalid UTF-8 in Close reason MUST be rejected
+	let badUtf8Close: List[U8] = [0x88 as U8, 0x04 as U8, 0x03 as U8, 0xE8 as U8, 0xFF as U8, 0xFE as U8]
+	if let .Ok(_) = DecodeFrame(badUtf8Close, false, 1024) {
+		t.Fail("expected invalid UTF-8 in Close reason to be rejected")
+	}
+}
+
+@Test
+fun TestFragmentationAssemblerWithInterleavedControlFrames(t: ^testing.Test) {
+	var asm = Assembler.New()
+	let fullMsg = "Lin WebSocket 你好🚀!"
+	let allBytes = StringToBytes(fullMsg)
+	// Split right inside the 3-byte UTF-8 sequence for '你' and 4-byte UTF-8 sequence for '🚀'
+	let part1 = SliceBytesForTest(allBytes, 0, 15) // ends after first byte of '你'
+	let part2 = SliceBytesForTest(allBytes, 15, 22) // ends inside '🚀'
+	let part3 = SliceBytesForTest(allBytes, 22, allBytes.Len())
+
+	// Fragment 1: Text, FIN=false
+	match asm.Feed(Frame.New(false, .Text, part1)) {
+		.Ok(.None) => t.Assert(asm.IsFragmented(), "assembler should be mid-fragmentation")
+		_ => t.Fail("expected .Ok(.None) on initial fragment")
+	}
+
+	// Interleaved Ping mid-fragmentation!
+	match asm.Feed(Frame.Ping(StringToBytes("hb-1"))) {
+		.Ok(.Some(.Ping(p))) => {
+			t.Equal(BytesToString(p), "hb-1")
+			t.Assert(asm.IsFragmented(), "interleaved Ping must preserve fragmentation state")
+		}
+		_ => t.Fail("expected interleaved Event.Ping")
+	}
+
+	// Fragment 2: Continuation, FIN=false
+	match asm.Feed(Frame.New(false, .Continuation, part2)) {
+		.Ok(.None) => t.Assert(asm.IsFragmented(), "assembler should remain mid-fragmentation")
+		_ => t.Fail("expected .Ok(.None) on intermediate continuation fragment")
+	}
+
+	// Interleaved Pong mid-fragmentation!
+	match asm.Feed(Frame.Pong(StringToBytes("hb-1"))) {
+		.Ok(.Some(.Pong(p))) => t.Equal(BytesToString(p), "hb-1")
+		_ => t.Fail("expected interleaved Event.Pong")
+	}
+
+	// Fragment 3: Continuation, FIN=true -> completes UTF-8 validation & emits Event.Text!
+	match asm.Feed(Frame.New(true, .Continuation, part3)) {
+		.Ok(.Some(.Text(s))) => {
+			t.Equal(s, fullMsg)
+			t.Assert(!asm.IsFragmented(), "assembler should reset after final fragment")
+		}
+		_ => t.Fail("expected completed Event.Text")
+	}
+
+	// Follow-up fragmented Binary message with arbitrary non-UTF-8 bytes (0xFF, 0x00, 0xFE)
+	let b1: List[U8] = [0xFF as U8, 0x00 as U8]
+	let b2: List[U8] = []
+	let b3: List[U8] = [0xFE as U8, 0x80 as U8]
+	_ = asm.Feed(Frame.New(false, .Binary, b1))
+	_ = asm.Feed(Frame.New(false, .Continuation, b2))
+	match asm.Feed(Frame.New(true, .Continuation, b3)) {
+		.Ok(.Some(.Binary(out))) => {
+			t.Equal(out.Len(), 4)
+			t.Equal(out[0], 0xFF as U8)
+			t.Equal(out[1], 0x00 as U8)
+			t.Equal(out[2], 0xFE as U8)
+			t.Equal(out[3], 0x80 as U8)
+		}
+		_ => t.Fail("expected completed Event.Binary")
+	}
+}
+
+fun SliceBytesForTest(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = start
+	for i < end {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestAssemblerProtocolAndUtf8Errors(t: ^testing.Test) {
+	// 1. Unexpected Continuation without initial fragment
+	var asm1 = Assembler.New()
+	if let .Ok(_) = asm1.Feed(Frame.New(true, .Continuation, StringToBytes("orphan"))) {
+		t.Fail("expected error on orphan Continuation frame")
+	}
+
+	// 2. Unexpected new data frame mid-fragmentation
+	var asm2 = Assembler.New()
+	_ = asm2.Feed(Frame.New(false, .Text, StringToBytes("part1")))
+	if let .Ok(_) = asm2.Feed(Frame.New(true, .Text, StringToBytes("interrupt"))) {
+		t.Fail("expected error on new Text frame before fragmented message finished")
+	}
+
+	// 3. Invalid UTF-8 sequences (overlong, UTF-16 surrogate U+D800, >U+10FFFF, truncated)
+	let overlong: List[U8] = [0xC0 as U8, 0xAF as U8]
+	let surrogate: List[U8] = [0xED as U8, 0xA0 as U8, 0x80 as U8]
+	let outOfRange: List[U8] = [0xF4 as U8, 0x90 as U8, 0x80 as U8, 0x80 as U8]
+	let truncated: List[U8] = [0xE4 as U8, 0xBD as U8]
+	t.Assert(!IsValidUtf8(overlong), "overlong 2-byte sequence must be invalid UTF-8")
+	t.Assert(!IsValidUtf8(surrogate), "UTF-16 surrogate must be invalid UTF-8")
+	t.Assert(!IsValidUtf8(outOfRange), ">U+10FFFF must be invalid UTF-8")
+	t.Assert(!IsValidUtf8(truncated), "truncated 3-byte sequence must be invalid UTF-8")
+
+	var asm3 = Assembler.New()
+	if let .Ok(_) = asm3.Feed(Frame.New(true, .Text, surrogate)) {
+		t.Fail("expected single-frame invalid UTF-8 Text to fail")
+	}
+
+	// Split invalid UTF-8 across two fragments -> fails upon reassembly
+	var asm4 = Assembler.New()
+	let p1: List[U8] = [0xED as U8]
+	let p2: List[U8] = [0xA0 as U8, 0x80 as U8]
+	_ = asm4.Feed(Frame.New(false, .Text, p1))
+	if let .Ok(_) = asm4.Feed(Frame.New(true, .Continuation, p2)) {
+		t.Fail("expected fragmented invalid UTF-8 Text to fail on completion")
+	}
+
+	// 4. Reassembled message size limit
+	var boundedAsm = Assembler.WithMaxBytes(8)
+	_ = boundedAsm.Feed(Frame.New(false, .Binary, StringToBytes("12345")))
+	if let .Ok(_) = boundedAsm.Feed(Frame.New(true, .Continuation, StringToBytes("6789"))) {
+		t.Fail("expected maxMessageBytes error when reassembled fragments exceed 8 bytes")
+	}
+}
+
+@Test
+fun TestParseWsUrl(t: ^testing.Test) {
+	let u1 = match ParseWsUrl("ws://example.com/socket") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			WsUrl{
+				scheme: ""
+				host: ""
+				port: 0
+				path: ""
+				hostHeader: ""
+			}
+		}
+	}
+	t.Equal(u1.scheme, "ws")
+	t.Equal(u1.host, "example.com")
+	t.Equal(u1.port, 80)
+	t.Equal(u1.path, "/socket")
+	t.Equal(u1.hostHeader, "example.com")
+
+	let u2 = match ParseWsUrl("wss://api.example.com:8443?token=xyz") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			WsUrl{
+				scheme: ""
+				host: ""
+				port: 0
+				path: ""
+				hostHeader: ""
+			}
+		}
+	}
+	t.Equal(u2.scheme, "wss")
+	t.Equal(u2.host, "api.example.com")
+	t.Equal(u2.port, 8443)
+	t.Equal(u2.path, "/?token=xyz")
+	t.Equal(u2.hostHeader, "api.example.com:8443")
+
+	let u3 = match ParseWsUrl("ws://[::1]:9001/chat") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			WsUrl{
+				scheme: ""
+				host: ""
+				port: 0
+				path: ""
+				hostHeader: ""
+			}
+		}
+	}
+	t.Equal(u3.host, "::1")
+	t.Equal(u3.port, 9001)
+	t.Equal(u3.hostHeader, "[::1]:9001")
+
+	// Reject fragment identifier (#), non-ws scheme, and out-of-range port
+	if let .Ok(_) = ParseWsUrl("ws://example.com/chat#section") {
+		t.Fail("expected #fragment in WebSocket URL to be rejected per RFC 6455 §3")
+	}
+	if let .Ok(_) = ParseWsUrl("http://example.com/chat") {
+		t.Fail("expected http:// scheme to be rejected")
+	}
+	if let .Ok(_) = ParseWsUrl("ws://example.com:70000/chat") {
+		t.Fail("expected port > 65535 to be rejected")
+	}
+}

@@ -1,0 +1,1437 @@
+//! Pure-Lin RFC 6455 WebSocket frame codec, handshake verifier, fragmentation assembler, and `std.net` client/server.
+
+import std.encoding
+import std.http
+import std.net
+import std.rand
+import std.strings
+
+/// RFC 6455 §4.2.2 globally unique identifier concatenated with `Sec-WebSocket-Key`.
+pub const WS_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Default maximum frame / reassembled message payload size (16 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: I64 = 16777216
+
+/// Top-level RFC 6455 §7.4.1 status code constants.
+pub const NORMAL_CLOSURE: I64 = 1000
+pub const GOING_AWAY: I64 = 1001
+pub const PROTOCOL_ERROR: I64 = 1002
+pub const UNSUPPORTED_DATA: I64 = 1003
+pub const INVALID_PAYLOAD: I64 = 1007
+pub const POLICY_VIOLATION: I64 = 1008
+pub const MESSAGE_TOO_BIG: I64 = 1009
+pub const INTERNAL_ERROR: I64 = 1011
+
+/// RFC 6455 §7.4.1 WebSocket close status codes and wire validation helpers.
+pub struct CloseCode {}
+
+def CloseCode {
+	pub const NORMAL_CLOSURE: I64 = 1000
+	pub const GOING_AWAY: I64 = 1001
+	pub const PROTOCOL_ERROR: I64 = 1002
+	pub const UNSUPPORTED_DATA: I64 = 1003
+	pub const NO_STATUS_RCVD: I64 = 1005
+	pub const ABNORMAL_CLOSURE: I64 = 1006
+	pub const INVALID_PAYLOAD: I64 = 1007
+	pub const POLICY_VIOLATION: I64 = 1008
+	pub const MESSAGE_TOO_BIG: I64 = 1009
+	pub const MANDATORY_EXT: I64 = 1010
+	pub const INTERNAL_ERROR: I64 = 1011
+
+	/// Returns `true` if `code` is permitted to appear on the wire in a Close control frame per RFC 6455 §7.4.
+	pub fun IsValidWireCode(code: I64) -> Bool {
+		if code < 1000 || code >= 5000 { return false }
+		if code == 1004 || code == 1005 || code == 1006 { return false }
+		if code >= 1015 && code < 3000 { return false }
+		true
+	}
+}
+
+/// RFC 6455 §5.2 4-bit WebSocket frame opcode.
+pub enum Opcode {
+	Continuation
+	Text
+	Binary
+	Close
+	Ping
+	Pong
+}
+
+def Opcode {
+	/// Decodes a 4-bit raw opcode value (`0x0..0xF`), returning `.None` for reserved opcodes.
+	pub fun FromByte(raw: U8) -> ?Opcode {
+		match raw as I64 {
+			0x0 => .Some(.Continuation)
+			0x1 => .Some(.Text)
+			0x2 => .Some(.Binary)
+			0x8 => .Some(.Close)
+			0x9 => .Some(.Ping)
+			0xA => .Some(.Pong)
+			_ => .None
+		}
+	}
+
+	/// Encodes this opcode into its 4-bit wire value.
+
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.Continuation => 0x0 as U8
+			.Text => 0x1 as U8
+			.Binary => 0x2 as U8
+			.Close => 0x8 as U8
+			.Ping => 0x9 as U8
+			.Pong => 0xA as U8
+		}
+	}
+
+	/// Returns `true` if this is a control frame opcode (`Close`, `Ping`, or `Pong`).
+
+	pub fun IsControl(self) -> Bool {
+		match self {
+			.Close => true
+			.Ping => true
+			.Pong => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if this is an initial data frame opcode (`Text` or `Binary`).
+
+	pub fun IsData(self) -> Bool {
+		match self {
+			.Text => true
+			.Binary => true
+			_ => false
+		}
+	}
+}
+
+/// Converts a `String` into a fresh `List[U8]` byte buffer.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `List[U8]` byte buffer into a `String`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun CloneBytes(src: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+/// Strictly validates `bytes` against RFC 3629 UTF-8 (rejecting overlong sequences, surrogates, and `> U+10FFFF`).
+pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
+	let n = bytes.Len()
+	var i = 0
+	for i < n {
+		let b0 = bytes[i]
+		if b0 < 0x80 as U8 {
+			i += 1
+		} else if b0 >= 0xC2 as U8 && b0 <= 0xDF as U8 {
+			if i + 1 >= n { return false }
+			let b1 = bytes[i + 1]
+			if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+			i += 2
+		} else if b0 >= 0xE0 as U8 && b0 <= 0xEF as U8 {
+			if i + 2 >= n { return false }
+			let b1 = bytes[i + 1]
+			let b2 = bytes[i + 2]
+			if b0 == 0xE0 as U8 {
+				if b1 < 0xA0 as U8 || b1 > 0xBF as U8 { return false }
+			} else if b0 == 0xED as U8 {
+				if b1 < 0x80 as U8 || b1 > 0x9F as U8 { return false }
+			} else {
+				if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+			}
+			if b2 < 0x80 as U8 || b2 > 0xBF as U8 { return false }
+			i += 3
+		} else if b0 >= 0xF0 as U8 && b0 <= 0xF4 as U8 {
+			if i + 3 >= n { return false }
+			let b1 = bytes[i + 1]
+			let b2 = bytes[i + 2]
+			let b3 = bytes[i + 3]
+			if b0 == 0xF0 as U8 {
+				if b1 < 0x90 as U8 || b1 > 0xBF as U8 { return false }
+			} else if b0 == 0xF4 as U8 {
+				if b1 < 0x80 as U8 || b1 > 0x8F as U8 { return false }
+			} else {
+				if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+			}
+			if b2 < 0x80 as U8 || b2 > 0xBF as U8 || b3 < 0x80 as U8 || b3 > 0xBF as U8 {
+				return false
+			}
+			i += 4
+		} else {
+			return false
+		}
+	}
+	true
+}
+
+/// Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
+pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
+	let out: List[U8] = []
+	var i = 0
+	for i < payload.Len() {
+		out.Push(payload[i] ^ maskKey[i & 3])
+		i += 1
+	}
+	out
+}
+
+// --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
+
+fun Sha1Rotl32(x: U64, n: U64) -> U64 {
+	let v = x & 0xFFFFFFFF as U64
+	(v << n | v >> 32 as U64 - n) & 0xFFFFFFFF as U64
+}
+
+fun Sha1PaddedByte(data: String, msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
+	if idx < msgLen { return data.ByteAt(idx) }
+	if idx == msgLen { return 0x80 as U8 }
+	if idx >= totalBytes - 8 {
+		let shift = ((totalBytes - 1 - idx) * 8) as U64
+		return (bitLen >> shift & 0xFF as U64) as U8
+	}
+	0 as U8
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of arbitrary-length `data`.
+pub fun Sha1Bytes(data: String) -> List[U8] {
+	let msgLen = data.Len()
+	let bitLen = msgLen as U64 * 8 as U64
+	let numBlocks = (msgLen + 72) / 64
+	let totalBytes = numBlocks * 64
+	let mask32 = 0xFFFFFFFF as U64
+
+	var words = Array[U64, 80].Zero()
+	var h0: U64 = 0x67452301 as U64
+	var h1: U64 = 0xEFCDAB89 as U64
+	var h2: U64 = 0x98BADCFE as U64
+	var h3: U64 = 0x10325476 as U64
+	var h4: U64 = 0xC3D2E1F0 as U64
+
+	var blk = 0
+	for blk < numBlocks {
+		let base = blk * 64
+		var t = 0
+		for t < 16 {
+			let off = base + t * 4
+			let b0 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off) as U64
+			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
+			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
+			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
+			words[t] = b0 << 24 as U64 | b1 << 16 as U64 | b2 << 8 as U64 | b3
+			t += 1
+		}
+		for t < 80 {
+			let x = words[t - 3] ^ words[t - 8] ^ words[t - 14] ^ words[t - 16]
+			words[t] = Sha1Rotl32(x, 1 as U64)
+			t += 1
+		}
+
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+
+		var i = 0
+		for i < 80 {
+			var f: U64 = 0 as U64
+			var k: U64 = 0 as U64
+			if i < 20 {
+				f = b & c | (b ^ mask32) & d
+				k = 0x5A827999 as U64
+			} else if i < 40 {
+				f = b ^ c ^ d
+				k = 0x6ED9EBA1 as U64
+			} else if i < 60 {
+				f = b & c | b & d | c & d
+				k = 0x8F1BBCDC as U64
+			} else {
+				f = b ^ c ^ d
+				k = 0xCA62C1D6 as U64
+			}
+			let next = Sha1Rotl32(a, 5 as U64) + f + e + k + words[i] & mask32
+			e = d
+			d = c
+			c = Sha1Rotl32(b, 30 as U64)
+			b = a
+			a = next
+			i += 1
+		}
+
+		h0 = h0 + a & mask32
+		h1 = h1 + b & mask32
+		h2 = h2 + c & mask32
+		h3 = h3 + d & mask32
+		h4 = h4 + e & mask32
+		blk += 1
+	}
+
+	let out: List[U8] = []
+	var hs = Array[U64, 5].Zero()
+	hs[0] = h0
+	hs[1] = h1
+	hs[2] = h2
+	hs[3] = h3
+	hs[4] = h4
+	var wi = 0
+	for wi < 5 {
+		let w = hs[wi]
+		out.Push((w >> 24 as U64 & 0xFF as U64) as U8)
+		out.Push((w >> 16 as U64 & 0xFF as U64) as U8)
+		out.Push((w >> 8 as U64 & 0xFF as U64) as U8)
+		out.Push((w & 0xFF as U64) as U8)
+		wi += 1
+	}
+	out
+}
+
+/// Computes the lowercase hexadecimal SHA-1 digest of `data`.
+pub fun Sha1Hex(data: String) -> String {
+	encoding.HexEncode(BytesToString(Sha1Bytes(data)))
+}
+
+/// Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
+pub fun ComputeAcceptKey(clientKey: String) -> String ! String {
+	let key = clientKey.Trim()
+	if key.Len() != 24 {
+		return .Err("ws: Sec-WebSocket-Key must be a 24-character Base64 nonce")
+	}
+	let raw = match encoding.Base64Decode(key) {
+		.Ok(v) => v
+		.Err(_) => return .Err("ws: Sec-WebSocket-Key is not valid Base64")
+	}
+	if raw.Len() != 16 || encoding.Base64Encode(raw) != key {
+		return .Err("ws: Sec-WebSocket-Key must canonically encode 16 bytes")
+	}
+	let digest = Sha1Bytes(key + WS_GUID)
+	.Ok(encoding.Base64Encode(BytesToString(digest)))
+}
+
+/// Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
+pub fun GenerateClientKey(var rng: rand.Rng) -> String {
+	let hi = rng.NextU64()
+	let lo = rng.NextU64()
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 8 {
+		let shift = ((7 - i) * 8) as U64
+		sb.AppendByte((hi >> shift & 0xFF as U64) as U8)
+		i += 1
+	}
+	var j = 0
+	for j < 8 {
+		let shift = ((7 - j) * 8) as U64
+		sb.AppendByte((lo >> shift & 0xFF as U64) as U8)
+		j += 1
+	}
+	encoding.Base64Encode(sb.Build())
+}
+
+fun StripCrLf(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b != b'\r' && b != b'\n' && b != 0 as U8 {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsReservedWsHeader(lowerName: String) -> Bool {
+	lowerName == "host" || lowerName == "upgrade" || lowerName == "connection" || lowerName == "sec-websocket-key" || lowerName == "sec-websocket-version" || lowerName == "sec-websocket-protocol"
+}
+
+/// Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
+pub fun BuildClientHandshake(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String, String]) -> String {
+	let cleanHost = StripCrLf(host.Trim())
+	let rawPath = StripCrLf(path.Trim())
+	let reqPath = if rawPath == "" {
+		"/"
+	} else if rawPath.StartsWith("/") {
+		rawPath
+	} else {
+		"/" + rawPath
+	}
+	let cleanKey = StripCrLf(key.Trim())
+	let cleanProto = StripCrLf(subprotocol.Trim())
+
+	let sb = StringBuilder.New()
+	sb.Append("GET ")
+	sb.Append(reqPath)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(cleanHost)
+	sb.Append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+	sb.Append(cleanKey)
+	sb.Append("\r\nSec-WebSocket-Version: 13\r\n")
+	if cleanProto != "" {
+		sb.Append("Sec-WebSocket-Protocol: ")
+		sb.Append(cleanProto)
+		sb.Append("\r\n")
+	}
+	var keys = extraHeaders.Keys()
+	keys.Sort()
+	var i = 0
+	for i < keys.Len() {
+		let rawK = keys[i]
+		let cleanK = StripCrLf(rawK.Trim())
+		if cleanK != "" && !IsReservedWsHeader(cleanK.ToLower()) {
+			let val = StripCrLf(extraHeaders.GetOr(rawK, "").Trim())
+			sb.Append(cleanK)
+			sb.Append(": ")
+			sb.Append(val)
+			sb.Append("\r\n")
+		}
+		i += 1
+	}
+	sb.Append("\r\n")
+	sb.Build()
+}
+
+fun HeaderHasTokenCI(headerVal: String, expectedLowerToken: String) -> Bool {
+	let parts = headerVal.Split(",")
+	var i = 0
+	for i < parts.Len() {
+		if parts[i].Trim().ToLower() == expectedLowerToken { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates an RFC 6455 §4.1 server `101 Switching Protocols` response against `expectedKey`,
+/// returning normalized lowercase response headers on success.
+pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map[String, String] ! String {
+	let expectedAccept = try ComputeAcceptKey(expectedKey)
+	let sep = rawHttpResp.IndexOf("\r\n\r\n")
+	if sep < 0 {
+		return .Err("ws: incomplete HTTP response headers (missing CRLFCRLF)")
+	}
+	let head = rawHttpResp.Slice(0, sep)
+	let lines = head.Split("\r\n")
+	if lines.Len() == 0 { return .Err("ws: empty HTTP status line") }
+	let statusLine = lines[0].Trim()
+	if !statusLine.StartsWith("HTTP/1.1 ") {
+		return .Err("ws: expected HTTP/1.1 response status line")
+	}
+	let restStatus = statusLine.Slice(9, statusLine.Len()).TrimLeft()
+	if restStatus.Len() < 3 || restStatus.Slice(0, 3) != "101" {
+		return .Err("ws: expected HTTP 101 Switching Protocols status")
+	}
+	if restStatus.Len() > 3 && restStatus.ByteAt(3) != b' ' && restStatus.ByteAt(3) != b'\t' {
+		return .Err("ws: invalid HTTP status code in handshake response")
+	}
+
+	let headers: Map[String, String] = [:]
+	var i = 1
+	for i < lines.Len() {
+		let line = lines[i]
+		if line.Len() == 0 {
+			i += 1
+			continue
+		}
+		let colon = line.IndexOf(":")
+		if colon <= 0 {
+			return .Err("ws: malformed HTTP header line in server handshake")
+		}
+		let name = line.Slice(0, colon).Trim().ToLower()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+		if headers.Has(name) {
+			headers.Set(name, headers.GetOr(name, "") + ", " + val)
+		} else {
+			headers.Set(name, val)
+		}
+		i += 1
+	}
+
+	let upgradeVal = headers.GetOr("upgrade", "")
+	if upgradeVal.ToLower() != "websocket" {
+		return .Err("ws: missing or invalid Upgrade: websocket header")
+	}
+	let connVal = headers.GetOr("connection", "")
+	if !HeaderHasTokenCI(connVal, "upgrade") {
+		return .Err("ws: missing Upgrade token in Connection header")
+	}
+	let acceptVal = headers.GetOr("sec-websocket-accept", "")
+	if acceptVal != expectedAccept {
+		return .Err("ws: Sec-WebSocket-Accept mismatch")
+	}
+	.Ok(headers)
+}
+
+@When(BuildTarget.HAS_OS_IO)
+fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
+	var found = ""
+	let keys = req.headers.Keys()
+	var i = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.Trim().ToLower() == lowerName {
+			let v = req.headers.GetOr(k, "").Trim()
+			if found == "" {
+				found = v
+			} else if v != "" {
+				found = found + ", " + v
+			}
+		}
+		i += 1
+	}
+	found
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
+/// (optionally including `Sec-WebSocket-Protocol` when `subprotocol != ""`).
+@When(BuildTarget.HAS_OS_IO)
+pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> String ! String {
+	if req.method != "GET" {
+		return .Err("ws: WebSocket upgrade requires HTTP GET method")
+	}
+	let upgradeVal = GetReqHeaderCI(req, "upgrade")
+	if !HeaderHasTokenCI(upgradeVal, "websocket") {
+		return .Err("ws: missing or invalid Upgrade: websocket header")
+	}
+	let connVal = GetReqHeaderCI(req, "connection")
+	if !HeaderHasTokenCI(connVal, "upgrade") {
+		return .Err("ws: missing Upgrade token in Connection header")
+	}
+	let verVal = GetReqHeaderCI(req, "sec-websocket-version")
+	if verVal != "13" {
+		return .Err("ws: unsupported Sec-WebSocket-Version (expected 13)")
+	}
+	let keyVal = GetReqHeaderCI(req, "sec-websocket-key")
+	let acceptKey = try ComputeAcceptKey(keyVal)
+
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+	sb.Append(acceptKey)
+	sb.Append("\r\n")
+	let cleanProto = StripCrLf(subprotocol.Trim())
+	if cleanProto != "" {
+		sb.Append("Sec-WebSocket-Protocol: ")
+		sb.Append(cleanProto)
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
+@When(BuildTarget.HAS_OS_IO)
+pub fun UpgradeRequest(req: http.Request) -> String ! String {
+	UpgradeRequestWithProtocol(req, "")
+}
+
+// --- RFC 6455 Wire Frame Codec ---
+
+/// A single RFC 6455 §5.2 WebSocket wire frame (`payload` stores unmasked application bytes).
+pub struct Frame {
+	pub fin: Bool
+	pub opcode: Opcode
+	pub masked: Bool
+	pub maskKey: Array[U8, 4]
+	pub payload: List[U8]
+}
+
+def Frame {
+	/// Constructs an unmasked `Frame`.
+	pub fun New(fin: Bool, opcode: Opcode, payload: List[U8]) -> Frame {
+		Frame{
+			fin: fin
+			opcode: opcode
+			masked: false
+			maskKey: Array[U8, 4].Zero()
+			payload: payload
+		}
+	}
+
+	/// Constructs a masked `Frame` with explicit 4-byte `maskKey`.
+
+	pub fun NewMasked(fin: Bool, opcode: Opcode, maskKey: Array[U8, 4], payload: List[U8]) -> Frame {
+		Frame{
+			fin: fin
+			opcode: opcode
+			masked: true
+			maskKey: maskKey
+			payload: payload
+		}
+	}
+
+	/// Constructs a single unmasked `Text` frame.
+
+	pub fun Text(text: String) -> Frame {
+		Frame.New(true, .Text, StringToBytes(text))
+	}
+
+	/// Constructs a single masked `Text` frame.
+
+	pub fun TextMasked(text: String, maskKey: Array[U8, 4]) -> Frame {
+		Frame.NewMasked(true, .Text, maskKey, StringToBytes(text))
+	}
+
+	/// Constructs a single unmasked `Binary` frame.
+
+	pub fun Binary(data: List[U8]) -> Frame {
+		Frame.New(true, .Binary, CloneBytes(data))
+	}
+
+	/// Constructs a single masked `Binary` frame.
+
+	pub fun BinaryMasked(data: List[U8], maskKey: Array[U8, 4]) -> Frame {
+		Frame.NewMasked(true, .Binary, maskKey, CloneBytes(data))
+	}
+
+	/// Constructs an unmasked `Ping` control frame.
+
+	pub fun Ping(data: List[U8]) -> Frame {
+		Frame.New(true, .Ping, CloneBytes(data))
+	}
+
+	/// Constructs an unmasked `Pong` control frame.
+
+	pub fun Pong(data: List[U8]) -> Frame {
+		Frame.New(true, .Pong, CloneBytes(data))
+	}
+
+	/// Constructs an empty-body `Close` control frame.
+
+	pub fun EmptyClose() -> Frame {
+		let empty: List[U8] = []
+		Frame.New(true, .Close, empty)
+	}
+
+	/// Constructs a `Close` control frame with 2-byte big-endian `code` and UTF-8 `reason`.
+
+	pub fun Close(code: I64, reason: String) -> Frame ! String {
+		if !CloseCode.IsValidWireCode(code) {
+			return .Err("ws: invalid close code for wire transmission: " + I64ToString(code))
+		}
+		if !reason.IsValidUtf8() { return .Err("ws: close reason must be valid UTF-8") }
+		if 2 + reason.Len() > 125 {
+			return .Err("ws: close control frame payload exceeds 125 bytes")
+		}
+		let payload: List[U8] = []
+		payload.Push((code >> 8 & 0xFF) as U8)
+		payload.Push((code & 0xFF) as U8)
+		var i = 0
+		for i < reason.Len() {
+			payload.Push(reason.ByteAt(i))
+			i += 1
+		}
+		.Ok(Frame.New(true, .Close, payload))
+	}
+}
+
+fun ValidateClosePayload(payload: List[U8]) -> Unit ! String {
+	let n = payload.Len()
+	if n == 0 { return .Ok(.()) }
+	if n == 1 { return .Err("ws: close frame payload cannot be 1 byte") }
+	let code = payload[0] as I64 << 8 | payload[1] as I64
+	if !CloseCode.IsValidWireCode(code) {
+		return .Err("ws: invalid close status code on wire: " + I64ToString(code))
+	}
+	let reasonBytes = SliceBytes(payload, 2, n)
+	if !IsValidUtf8(reasonBytes) {
+		return .Err("ws: invalid UTF-8 in close frame reason")
+	}
+	.Ok(.())
+}
+
+/// Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
+pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
+	let n = frame.payload.Len()
+	if frame.opcode.IsControl() {
+		if !frame.fin {
+			return .Err("ws: control frames must not be fragmented (FIN must be true)")
+		}
+		if n > 125 { return .Err("ws: control frame payload length exceeds 125 bytes") }
+		if frame.opcode == .Close {
+			try ValidateClosePayload(frame.payload)
+		}
+	}
+
+	let out: List[U8] = []
+	let finBit = if frame.fin { 0x80 } else { 0x00 }
+	let b0 = (finBit | frame.opcode.ToByte() as I64) as U8
+	out.Push(b0)
+
+	let maskBit = if frame.masked { 0x80 } else { 0x00 }
+	if n < 126 {
+		out.Push((maskBit | n) as U8)
+	} else if n <= 65535 {
+		out.Push((maskBit | 126) as U8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	} else {
+		out.Push((maskBit | 127) as U8)
+		let u = n as U64
+		out.Push((u >> 56 as U64 & 0x7F as U64) as U8)
+		out.Push((u >> 48 as U64 & 0xFF as U64) as U8)
+		out.Push((u >> 40 as U64 & 0xFF as U64) as U8)
+		out.Push((u >> 32 as U64 & 0xFF as U64) as U8)
+		out.Push((u >> 24 as U64 & 0xFF as U64) as U8)
+		out.Push((u >> 16 as U64 & 0xFF as U64) as U8)
+		out.Push((u >> 8 as U64 & 0xFF as U64) as U8)
+		out.Push((u & 0xFF as U64) as U8)
+	}
+
+	if frame.masked {
+		out.Push(frame.maskKey[0])
+		out.Push(frame.maskKey[1])
+		out.Push(frame.maskKey[2])
+		out.Push(frame.maskKey[3])
+		var i = 0
+		for i < n {
+			out.Push(frame.payload[i] ^ frame.maskKey[i & 3])
+			i += 1
+		}
+	} else {
+		var i = 0
+		for i < n {
+			out.Push(frame.payload[i])
+			i += 1
+		}
+	}
+	.Ok(out)
+}
+
+/// Incrementally parses a single RFC 6455 frame from `buf`:
+/// - Returns `.Ok(.None)` when `buf` contains an incomplete frame prefix and needs more bytes.
+/// - Returns `.Ok(.Some(.(frame, consumedBytes)))` when a full valid frame is decoded (with `frame.payload` unmasked).
+/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
+pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
+	let bufLen = buf.Len()
+	if bufLen < 2 { return .Ok(.None) }
+
+	let b0 = buf[0] as I64
+	let b1 = buf[1] as I64
+	let fin = b0 & 0x80 != 0
+	let rsv = b0 & 0x70
+	if rsv != 0 {
+		return .Err("ws: non-zero RSV1/RSV2/RSV3 bits without negotiated extension")
+	}
+
+	let opcode = match Opcode.FromByte((b0 & 0x0F) as U8) {
+		.Some(op) => op
+		.None => return .Err("ws: unknown or reserved opcode")
+	}
+
+	let masked = b1 & 0x80 != 0
+	if requireMasked && !masked {
+		return .Err("ws: unmasked client frame rejected (RFC 6455 §5.1)")
+	}
+	if !requireMasked && masked {
+		return .Err("ws: masked server frame rejected (RFC 6455 §5.1)")
+	}
+
+	let len7 = b1 & 0x7F
+	if opcode.IsControl() {
+		if !fin {
+			return .Err("ws: fragmented control frame rejected (RFC 6455 §5.5)")
+		}
+		if len7 > 125 {
+			return .Err("ws: control frame payload exceeds 125 bytes (RFC 6455 §5.5)")
+		}
+	}
+
+	var headerLen: I64 = 2
+	var payloadLen: I64 = len7
+	if len7 == 126 {
+		if bufLen < 4 { return .Ok(.None) }
+		payloadLen = buf[2] as I64 << 8 | buf[3] as I64
+		if payloadLen < 126 {
+			return .Err("ws: non-minimal 16-bit payload length encoding")
+		}
+		headerLen = 4
+	} else if len7 == 127 {
+		if bufLen < 10 { return .Ok(.None) }
+		if buf[2] & 0x80 as U8 != 0 as U8 {
+			return .Err("ws: 64-bit payload length MSB must be 0")
+		}
+		var len64: U64 = 0 as U64
+		var k = 0
+		for k < 8 {
+			len64 = len64 << 8 as U64 | buf[2 + k] as U64
+			k += 1
+		}
+		payloadLen = len64 as I64
+		if payloadLen <= 65535 {
+			return .Err("ws: non-minimal 64-bit payload length encoding")
+		}
+		headerLen = 10
+	}
+
+	if maxPayloadBytes >= 0 && payloadLen > maxPayloadBytes {
+		return .Err("ws: frame payload exceeds maxPayloadBytes limit")
+	}
+
+	let maskLen = if masked { 4 } else { 0 }
+	if payloadLen > 9223372036854775000 - headerLen - maskLen {
+		return .Err("ws: frame length overflow")
+	}
+	let totalLen = headerLen + maskLen + payloadLen
+	if bufLen < totalLen { return .Ok(.None) }
+
+	var maskKey = Array[U8, 4].Zero()
+	if masked {
+		maskKey[0] = buf[headerLen]
+		maskKey[1] = buf[headerLen + 1]
+		maskKey[2] = buf[headerLen + 2]
+		maskKey[3] = buf[headerLen + 3]
+	}
+
+	let payloadOff = headerLen + maskLen
+	let payload: List[U8] = []
+	if masked {
+		var i = 0
+		for i < payloadLen {
+			payload.Push(buf[payloadOff + i] ^ maskKey[i & 3])
+			i += 1
+		}
+	} else {
+		var i = 0
+		for i < payloadLen {
+			payload.Push(buf[payloadOff + i])
+			i += 1
+		}
+	}
+
+	if opcode == .Close {
+		try ValidateClosePayload(payload)
+	}
+
+	let frame = Frame{
+		fin: fin
+		opcode: opcode
+		masked: masked
+		maskKey: maskKey
+		payload: payload
+	}
+	.Ok(.Some(.(frame, totalLen)))
+}
+
+// --- RFC 6455 §5.4 Fragmentation Reassembly & Message Events ---
+
+/// High-level WebSocket protocol event emitted by `Assembler` and `Conn.ReadEvent`.
+pub enum Event {
+	Text(String)
+	Binary(List[U8])
+	Ping(List[U8])
+	Pong(List[U8])
+	Close(I64, String)
+}
+
+/// RFC 6455 §5.4 stateful message fragmentation assembler with interleaved control-frame support and UTF-8 validation.
+pub struct Assembler {
+	inProgress: Bool
+	msgOpcode: Opcode
+	buffer: List[U8]
+	pub maxMessageBytes: I64
+}
+
+def Assembler {
+	/// Creates an `Assembler` with `DEFAULT_MAX_PAYLOAD_BYTES` (16 MiB).
+	pub fun New() -> Assembler {
+		let empty: List[U8] = []
+		Assembler{
+			inProgress: false
+			msgOpcode: .Continuation
+			buffer: empty
+			maxMessageBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		}
+	}
+
+	/// Creates an `Assembler` with a custom `maxMessageBytes` limit.
+
+	pub fun WithMaxBytes(maxMessageBytes: I64) -> Assembler {
+		let empty: List[U8] = []
+		Assembler{
+			inProgress: false
+			msgOpcode: .Continuation
+			buffer: empty
+			maxMessageBytes: maxMessageBytes
+		}
+	}
+
+	/// Returns `true` while a fragmented data message is currently mid-reassembly.
+
+	pub fun IsFragmented(self) -> Bool {
+		self.inProgress
+	}
+
+	/// Clears any partial fragmented message state.
+
+	pub fun Reset(var self) {
+		self.inProgress = false
+		self.msgOpcode = .Continuation
+		self.buffer.Clear()
+	}
+
+	/// Feeds a decoded `Frame` into the fragmentation state machine:
+	/// - Control frames (`Ping`, `Pong`, `Close`) are validated and emitted immediately even mid-fragmentation.
+	/// - Initial/continuation fragments return `.Ok(.None)` until the final `fin == true` frame completes the message.
+	/// - Completed `Text` messages and `Close` reasons are strictly validated as RFC 3629 UTF-8.
+
+	pub fun Feed(var self, frame: Frame) -> ?Event ! String {
+		if frame.opcode.IsControl() {
+			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if frame.payload.Len() > 125 {
+				return .Err("ws: control frame payload exceeds 125 bytes")
+			}
+			match frame.opcode {
+				.Ping => return .Ok(.Some(Event.Ping(CloneBytes(frame.payload))))
+				.Pong => return .Ok(.Some(Event.Pong(CloneBytes(frame.payload))))
+				.Close => {
+					try ValidateClosePayload(frame.payload)
+					if frame.payload.Len() == 0 {
+						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
+					}
+					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
+					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
+				}
+				_ => return .Err("ws: unexpected control opcode")
+			}
+		}
+
+		if frame.opcode.IsData() {
+			if self.inProgress {
+				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+			}
+			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
+				return .Err("ws: message payload exceeds maxMessageBytes limit")
+			}
+			if frame.fin {
+				if frame.opcode == .Text {
+					if !IsValidUtf8(frame.payload) {
+						return .Err("ws: invalid UTF-8 in Text message")
+					}
+					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
+				}
+				return .Ok(.Some(Event.Binary(CloneBytes(frame.payload))))
+			}
+			self.inProgress = true
+			self.msgOpcode = frame.opcode
+			self.buffer = CloneBytes(frame.payload)
+			return .Ok(.None)
+		}
+
+		// Opcode.Continuation
+		if !self.inProgress {
+			return .Err("ws: unexpected Continuation frame without active fragmented message")
+		}
+		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+			self.Reset()
+			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+		}
+		var i = 0
+		for i < frame.payload.Len() {
+			self.buffer.Push(frame.payload[i])
+			i += 1
+		}
+		if !frame.fin { return .Ok(.None) }
+
+		let op = self.msgOpcode
+		let completed = CloneBytes(self.buffer)
+		self.Reset()
+		if op == .Text {
+			if !IsValidUtf8(completed) {
+				return .Err("ws: invalid UTF-8 in reassembled Text message")
+			}
+			return .Ok(.Some(Event.Text(BytesToString(completed))))
+		}
+		.Ok(.Some(Event.Binary(completed)))
+	}
+}
+
+// --- WebSocket URL Parser (`ws://` and `wss://`) ---
+
+/// Parsed WebSocket endpoint URL (`ws://` or `wss://`).
+pub struct WsUrl {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub path: String
+	pub hostHeader: String
+}
+
+/// Parses a `ws://` or `wss://` URI per RFC 6455 §3 (rejecting `#fragment` components).
+pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
+	let u = wsUrl.Trim()
+	if u.IndexOf("#") >= 0 {
+		return .Err("ws: fragment identifiers (#) are forbidden in WebSocket URIs (RFC 6455 §3)")
+	}
+	var scheme = ""
+	var rest = ""
+	var defaultPort: I64 = 80
+	let lower = u.ToLower()
+	if lower.StartsWith("ws://") {
+		scheme = "ws"
+		rest = u.Slice(5, u.Len())
+		defaultPort = 80
+	} else if lower.StartsWith("wss://") {
+		scheme = "wss"
+		rest = u.Slice(6, u.Len())
+		defaultPort = 443
+	} else {
+		return .Err("ws: unsupported URL scheme (expected ws:// or wss://)")
+	}
+
+	var splitIdx = rest.Len()
+	var i = 0
+	for i < rest.Len() {
+		let c = rest.ByteAt(i)
+		if c == b'/' || c == b'?' {
+			splitIdx = i
+			break
+		}
+		i += 1
+	}
+
+	let authority = rest.Slice(0, splitIdx)
+	if authority.Len() == 0 { return .Err("ws: empty host in WebSocket URL") }
+	let rawTail = if splitIdx < rest.Len() { rest.Slice(splitIdx, rest.Len()) } else { "/" }
+	let reqPath = if rawTail.StartsWith("/") { rawTail } else { "/" + rawTail }
+
+	var host = ""
+	var port: I64 = defaultPort
+	var explicitPort = false
+
+	if authority.StartsWith("[") {
+		let closeBracket = authority.IndexOf("]")
+		if closeBracket <= 1 {
+			return .Err("ws: malformed bracketed IPv6 host in WebSocket URL")
+		}
+		host = authority.Slice(1, closeBracket)
+		if closeBracket + 1 < authority.Len() {
+			if authority.ByteAt(closeBracket + 1) != b':' {
+				return .Err("ws: invalid authority suffix after IPv6 host")
+			}
+			let portStr = authority.Slice(closeBracket + 2, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err("ws: invalid port in WebSocket URL")
+			}
+			explicitPort = true
+		}
+	} else {
+		let colon = authority.IndexOf(":")
+		if colon >= 0 {
+			host = authority.Slice(0, colon)
+			let portStr = authority.Slice(colon + 1, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err("ws: invalid port in WebSocket URL")
+			}
+			explicitPort = true
+		} else {
+			host = authority
+		}
+	}
+
+	if host.Len() == 0 { return .Err("ws: empty host in WebSocket URL") }
+	if port <= 0 || port > 65535 { return .Err("ws: port out of range (1..65535)") }
+
+	let fmtHost = if host.IndexOf(":") >= 0 { "[" + host + "]" } else { host }
+	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + I64ToString(port) } else { fmtHost }
+	.Ok(WsUrl{
+		scheme: scheme
+		host: host
+		port: port
+		path: reqPath
+		hostHeader: hostHeader
+	})
+}
+
+// --- `std.net.TcpStream` Client & Server `Conn` ---
+
+@When(BuildTarget.HAS_OS_IO)
+fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
+	var offset = 0
+	for offset < data.Len() {
+		let sent = try stream.Send(data.Slice(offset, data.Len()))
+		if sent <= 0 { return .Err("ws: socket closed during write") }
+		offset += sent
+	}
+	.Ok(.())
+}
+
+@When(BuildTarget.HAS_OS_IO)
+fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+	var wire = ""
+	for wire.Len() <= maxHeaderBytes {
+		let chunk = try stream.Recv(4096)
+		if chunk.Len() == 0 {
+			return .Err("ws: connection closed before HTTP handshake completed")
+		}
+		wire += chunk
+		let sep = wire.IndexOf("\r\n\r\n")
+		if sep >= 0 {
+			if sep + 4 > maxHeaderBytes {
+				return .Err("ws: HTTP handshake headers exceed size limit")
+			}
+			let headBlock = wire.Slice(0, sep + 4)
+			let tail = wire.Slice(sep + 4, wire.Len())
+			return .Ok(.(headBlock, StringToBytes(tail)))
+		}
+	}
+	.Err("ws: HTTP handshake headers exceed size limit")
+}
+
+@When(BuildTarget.HAS_OS_IO)
+fun DropPrefixBytes(buf: List[U8], count: I64) -> List[U8] {
+	if count <= 0 { return buf }
+	if count >= buf.Len() {
+		let empty: List[U8] = []
+		return empty
+	}
+	SliceBytes(buf, count, buf.Len())
+}
+
+/// A live RFC 6455 WebSocket client or server connection backed by `std.net.TcpStream`.
+@When(BuildTarget.HAS_OS_IO)
+pub struct Conn {
+	stream: net.TcpStream
+	pub isClient: Bool
+	rng: rand.Rng
+	readBuf: List[U8]
+	assembler: Assembler
+	pub maxFrameBytes: I64
+	headers: Map[String, String]
+	path: String
+	closed: Bool
+	closeSent: Bool
+}
+
+@When(BuildTarget.HAS_OS_IO)
+def Conn {
+	fun NextMaskKey(var self) -> Array[U8, 4] {
+		let r = self.rng.NextU64()
+		var key = Array[U8, 4].Zero()
+		key[0] = (r >> 24 as U64 & 0xFF as U64) as U8
+		key[1] = (r >> 16 as U64 & 0xFF as U64) as U8
+		key[2] = (r >> 8 as U64 & 0xFF as U64) as U8
+		key[3] = (r & 0xFF as U64) as U8
+		key
+	}
+
+	fun BuildOutgoingFrame(var self, opcode: Opcode, payload: List[U8]) -> Frame {
+		if self.isClient {
+			let key = self.NextMaskKey()
+			return Frame.NewMasked(true, opcode, key, payload)
+		}
+		Frame.New(true, opcode, payload)
+	}
+
+	/// Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
+
+	pub fun Headers(self) -> Map[String, String] {
+		self.headers
+	}
+
+	/// Returns the HTTP request path negotiated during the opening handshake.
+
+	pub fun Path(self) -> String {
+		self.path
+	}
+
+	/// Returns `true` if the connection has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Encodes and writes a raw `Frame` over the underlying `TcpStream`.
+
+	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		let wire = try EncodeFrame(frame)
+		SendAllString(self.stream, BytesToString(wire))
+	}
+
+	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
+
+	pub fun SendText(var self, text: String) -> Unit ! String {
+		if !text.IsValidUtf8() {
+			return .Err("ws: SendText payload must be valid UTF-8")
+		}
+		let frame = self.BuildOutgoingFrame(.Text, StringToBytes(text))
+		self.SendFrame(frame)
+	}
+
+	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
+
+	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! String {
+		let frame = self.BuildOutgoingFrame(.Binary, CloneBytes(payload))
+		self.SendFrame(frame)
+	}
+
+	/// Sends a `Ping` control frame (`<= 125` bytes).
+
+	pub fun SendPing(var self, payload: List[U8]) -> Unit ! String {
+		let frame = self.BuildOutgoingFrame(.Ping, CloneBytes(payload))
+		self.SendFrame(frame)
+	}
+
+	/// Sends a `Pong` control frame (`<= 125` bytes).
+
+	pub fun SendPong(var self, payload: List[U8]) -> Unit ! String {
+		let frame = self.BuildOutgoingFrame(.Pong, CloneBytes(payload))
+		self.SendFrame(frame)
+	}
+
+	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
+
+	pub fun Close(var self, code: I64, reason: String) -> Unit ! String {
+		let unmaskedClose = try Frame.Close(code, reason)
+		if !self.closed && !self.closeSent {
+			let frame = self.BuildOutgoingFrame(.Close, unmaskedClose.payload)
+			self.closeSent = true
+			let res = self.SendFrame(frame)
+			self.Shutdown()
+			return res
+		}
+		self.Shutdown()
+		.Ok(.())
+	}
+
+	/// Immediately closes the underlying `TcpStream` without sending a close frame.
+
+	pub fun Shutdown(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+		}
+	}
+
+	fun FailProtocol(var self, err: String) {
+		if !self.closed && !self.closeSent {
+			let code = if err.Contains("UTF-8") {
+				CloseCode.INVALID_PAYLOAD
+			} else if err.Contains("max") {
+				CloseCode.MESSAGE_TOO_BIG
+			} else {
+				CloseCode.PROTOCOL_ERROR
+			}
+			let payload: List[U8] = [(code >> 8 & 0xFF) as U8, (code & 0xFF) as U8]
+			let frame = self.BuildOutgoingFrame(.Close, payload)
+			self.closeSent = true
+			if let .Ok(wire) = EncodeFrame(frame) {
+				_ = SendAllString(self.stream, BytesToString(wire))
+			}
+		}
+		self.Shutdown()
+	}
+
+	/// Reads the next reassembled `Event` from the WebSocket connection:
+	/// - Automatically replies with a matching `Pong` frame whenever a `Ping` frame arrives.
+	/// - Automatically echoes a `Close` response frame and closes the underlying stream on peer `Close`.
+
+	pub fun ReadEvent(var self) -> Event ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		for {
+			let decoded = match DecodeFrame(self.readBuf, !self.isClient, self.maxFrameBytes) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.FailProtocol(e)
+					return .Err(e)
+				}
+			}
+			match decoded {
+				.Some(pair) => {
+					let frame = pair.0
+					let consumed = pair.1
+					self.readBuf = DropPrefixBytes(self.readBuf, consumed)
+					let maybeEv = match self.assembler.Feed(frame) {
+						.Ok(v) => v
+						.Err(e) => {
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+					}
+					if let .Some(ev) = maybeEv {
+						match ev {
+							.Ping(data) => {
+								if !self.closeSent {
+									try self.SendPong(data)
+								}
+								return .Ok(Event.Ping(data))
+							}
+							.Close(code, reason) => {
+								if !self.closeSent {
+									let replyPayload: List[U8] = []
+									if code != CloseCode.NO_STATUS_RCVD && CloseCode.IsValidWireCode(code) {
+										replyPayload.Push((code >> 8 & 0xFF) as U8)
+										replyPayload.Push((code & 0xFF) as U8)
+									}
+									let reply = self.BuildOutgoingFrame(.Close, replyPayload)
+									self.closeSent = true
+									if let .Ok(wire) = EncodeFrame(reply) {
+										_ = SendAllString(self.stream, BytesToString(wire))
+									}
+								}
+								self.Shutdown()
+								return .Ok(Event.Close(code, reason))
+							}
+							_ => return .Ok(ev)
+						}
+					}
+				}
+				.None => {
+					let chunk = match self.stream.Recv(4096) {
+						.Ok(c) => c
+						.Err(e) => {
+							self.Shutdown()
+							return .Err(e)
+						}
+					}
+					if chunk.Len() == 0 {
+						self.Shutdown()
+						return .Err("ws: unexpected EOF on WebSocket stream")
+					}
+					var i = 0
+					for i < chunk.Len() {
+						self.readBuf.Push(chunk.ByteAt(i))
+						i += 1
+					}
+				}
+			}
+		}
+		.Err("ws: connection closed")
+	}
+}
+
+/// Connects to a `ws://` URL over `std.net.TcpStream` with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
+@When(BuildTarget.HAS_OS_IO)
+pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String, String]) -> Conn ! String {
+	let u = try ParseWsUrl(wsUrl)
+	if u.scheme != "ws" {
+		return .Err("ws: Connect only supports ws:// over plain std.net.TcpStream")
+	}
+	let ip = try net.ResolveHost(u.host)
+	var stream = try net.TcpStream.Connect(ip, u.port)
+	var rng = rand.Rng.New()
+	let key = GenerateClientKey(var rng)
+	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, subprotocol, extraHeaders)
+	if let .Err(e) = SendAllString(stream, reqWire) {
+		stream.Close()
+		return .Err(e)
+	}
+	let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	let respHeaders = match ValidateServerHandshake(headPair.0, key) {
+		.Ok(h) => h
+		.Err(e) => {
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	.Ok(Conn{
+		stream: stream
+		isClient: true
+		rng: rng
+		readBuf: headPair.1
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		headers: respHeaders
+		path: u.path
+		closed: false
+		closeSent: false
+	})
+}
+
+/// Connects to a `ws://host[:port][/path]` endpoint over `std.net.TcpStream` and performs the RFC 6455 opening handshake.
+@When(BuildTarget.HAS_OS_IO)
+pub fun Connect(wsUrl: String) -> Conn ! String {
+	let empty: Map[String, String] = [:]
+	ConnectWithHeaders(wsUrl, "", empty)
+}
+
+/// Upgrades an accepted server `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
+@When(BuildTarget.HAS_OS_IO)
+pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
+	var stream = conn
+	let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	let firstLineEnd = headPair.0.IndexOf("\r\n")
+	if firstLineEnd <= 0 || !headPair.0.Slice(0, firstLineEnd).Trim().EndsWith(" HTTP/1.1") {
+		_ = SendAllString(stream, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		stream.Close()
+		return .Err("ws: expected HTTP/1.1 upgrade request line")
+	}
+	let req = match http.ParseRequest(headPair.0) {
+		.Ok(r) => r
+		.Err(e) => {
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	let respWire = match UpgradeRequest(req) {
+		.Ok(w) => w
+		.Err(e) => {
+			_ = SendAllString(stream, "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	if let .Err(e) = SendAllString(stream, respWire) {
+		stream.Close()
+		return .Err(e)
+	}
+	.Ok(Conn{
+		stream: stream
+		isClient: false
+		rng: rand.Rng.New()
+		readBuf: headPair.1
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		headers: req.headers
+		path: req.path
+		closed: false
+		closeSent: false
+	})
+}
