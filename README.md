@@ -119,6 +119,11 @@ pub fun Main() -> I64 {
 }
 ```
 
+## Notes
+
+- Top-level close-code constants (`ws.NORMAL_CLOSURE`, `ws.GOING_AWAY`, ...) are aliases of the canonical `ws.CloseCode.*` constants.
+- `DecodeFrameAt` / `DecodeFrame` copy (and unmask) the frame payload into a fresh `List[U8]` because `Frame.payload` is an owning public `List[U8]` field. This is intentional for API compatibility; callers needing a zero-copy payload view can retain their own receive buffer and slice offsets alongside the decoded frame.
+
 ## License
 
 Apache-2.0

@@ -12,15 +12,15 @@ pub const WS_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 /// Default maximum frame / reassembled message payload size (16 MiB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: I64 = 16777216
 
-/// Top-level RFC 6455 §7.4.1 status code constants.
-pub const NORMAL_CLOSURE: I64 = 1000
-pub const GOING_AWAY: I64 = 1001
-pub const PROTOCOL_ERROR: I64 = 1002
-pub const UNSUPPORTED_DATA: I64 = 1003
-pub const INVALID_PAYLOAD: I64 = 1007
-pub const POLICY_VIOLATION: I64 = 1008
-pub const MESSAGE_TOO_BIG: I64 = 1009
-pub const INTERNAL_ERROR: I64 = 1011
+/// Top-level RFC 6455 §7.4.1 status code constants (aliases of `CloseCode.*`).
+pub const NORMAL_CLOSURE: I64 = CloseCode.NORMAL_CLOSURE
+pub const GOING_AWAY: I64 = CloseCode.GOING_AWAY
+pub const PROTOCOL_ERROR: I64 = CloseCode.PROTOCOL_ERROR
+pub const UNSUPPORTED_DATA: I64 = CloseCode.UNSUPPORTED_DATA
+pub const INVALID_PAYLOAD: I64 = CloseCode.INVALID_PAYLOAD
+pub const POLICY_VIOLATION: I64 = CloseCode.POLICY_VIOLATION
+pub const MESSAGE_TOO_BIG: I64 = CloseCode.MESSAGE_TOO_BIG
+pub const INTERNAL_ERROR: I64 = CloseCode.INTERNAL_ERROR
 
 /// RFC 6455 §7.4.1 WebSocket close status codes and wire validation helpers.
 pub struct CloseCode {}
@@ -800,7 +800,6 @@ pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloa
 	}
 
 	let opcode = match Opcode.FromByte((b0 & 0x0F) as U8) {
-
 		.Some(op) => op
 		.None => return .Err("ws: unknown or reserved opcode")
 	}
@@ -870,6 +869,9 @@ pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloa
 	}
 
 	let payloadOff = offset + headerLen + maskLen
+	// `Frame.payload` is an owning `List[U8]` in the public API, so the decoder copies (and
+	// unmasks) payload bytes into a fresh list. Keeping the copy preserves API compatibility;
+	// callers that need a zero-copy view should read from their own retained `buf`/stream state.
 	let payload = if masked { MaskSlice(buf, payloadOff, payloadLen, maskKey) } else { SliceBytes(buf, payloadOff, payloadOff + payloadLen) }
 
 	if opcode == .Close {
