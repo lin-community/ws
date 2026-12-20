@@ -240,24 +240,82 @@ pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
 	MaskSlice(payload, 0, payload.Len(), maskKey)
 }
 
+const MASK_KEY_POOL_BYTES: I64 = 4096
+
+struct MaskKeyPoolState {
+	buffer: List[U8]
+	pos: I64
+}
+
+// Lazily initialized CSPRNG output buffer shared by all connections. Mutex-guarded so concurrent
+// senders each receive a distinct, non-overlapping 4-byte slice of OS CSPRNG output.
+let maskKeyPoolMu: Mutex[?MaskKeyPoolState] = Mutex[?MaskKeyPoolState].New(.None)
+
+fun NextMaskKeyInPool(var state: MaskKeyPoolState) -> ?Array[U8, 4] {
+	if state.pos + 4 > state.buffer.Len() { return .None }
+	var key = Array[U8, 4].Zero()
+	key[0] = state.buffer[state.pos]
+	key[1] = state.buffer[state.pos + 1]
+	key[2] = state.buffer[state.pos + 2]
+	key[3] = state.buffer[state.pos + 3]
+	state.pos += 4
+	.Some(key)
+}
+
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+fun RefillMaskKeyPool(var state: MaskKeyPoolState) -> Unit ! String {
+	let raw = match rand.RandomBytes(MASK_KEY_POOL_BYTES) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key pool: " + e.ToString())
+	}
+	if raw.Len() != MASK_KEY_POOL_BYTES {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key pool")
+	}
+	state.buffer = raw
+	state.pos = 0
+	.Ok(.())
+}
+
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+fun TakeMaskKeyFromPool(var state: MaskKeyPoolState) -> Array[U8, 4] ! String {
+	if state.pos + 4 > state.buffer.Len() {
+		match RefillMaskKeyPool(var state) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+	}
+	match NextMaskKeyInPool(var state) {
+		.Some(key) => .Ok(key)
+		.None => .Err("ws: CSPRNG masking key pool exhausted without replenishment")
+	}
+}
+
 /// Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
 ///
+/// Keys are drawn sequentially from a 4 KiB OS CSPRNG buffer, refilled on demand, to avoid one
+/// kernel syscall per outgoing frame. Each key is a distinct 4-byte slice of authentic CSPRNG output.
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
 @When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
-	let raw = match rand.RandomBytes(4) {
-		.Ok(v) => v
-		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
-	}
-	if raw.Len() != 4 {
-		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
-	}
-	var key = Array[U8, 4].Zero()
-	key[0] = raw[0]
-	key[1] = raw[1]
-	key[2] = raw[2]
-	key[3] = raw[3]
-	.Ok(key)
+	let outKey = box Array[U8, 4].Zero()
+	let outErr = box ""
+	maskKeyPoolMu.With((slot) => {
+		var state = match *slot {
+			.Some(v) => v
+			.None => MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
+		}
+		match TakeMaskKeyFromPool(var state) {
+			.Ok(key) => {
+				*outKey = key
+			}
+			.Err(e) => {
+				*outErr = e
+			}
+		}
+		*slot = .Some(state)
+	})
+	if *outErr != "" { return .Err(*outErr) }
+	.Ok(*outKey)
 }
 
 // --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
@@ -1305,16 +1363,30 @@ def Conn {
 	}
 
 	/// Encodes and writes a raw `Frame` over the underlying `TcpStream`.
+	///
+	/// Any transport write failure marks the connection closed (via `Shutdown`) so subsequent
+	/// operations fail fast on a broken connection. Frame validation errors do not close it.
 	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
 		if self.closed { return .Err("ws: connection is closed") }
-		let header = try EncodeFrameHeader(frame)
-		try SendAllBytesTcp(self.stream, header)
+		let header = match EncodeFrameHeader(frame) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		match SendAllBytesTcp(self.stream, header) {
+			.Ok(_) => {}
+			.Err(e) => {
+				self.Shutdown()
+				return .Err(e)
+			}
+		}
 		if frame.payload.Len() > 0 {
-			if frame.masked {
-				let masked = MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey)
-				try SendAllBytesTcp(self.stream, masked)
-			} else {
-				try SendAllBytesTcp(self.stream, frame.payload)
+			let wirePayload = if frame.masked { MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey) } else { frame.payload }
+			match SendAllBytesTcp(self.stream, wirePayload) {
+				.Ok(_) => {}
+				.Err(e) => {
+					self.Shutdown()
+					return .Err(e)
+				}
 			}
 		}
 		.Ok(.())
@@ -1420,7 +1492,13 @@ def Conn {
 						match ev {
 							.Ping(data) => {
 								if !self.closeSent {
-									try self.SendPong(data)
+									match self.SendPong(data) {
+										.Ok(_) => {}
+										.Err(e) => {
+											self.Shutdown()
+											return .Err(e)
+										}
+									}
 								}
 								return .Ok(Event.Ping(data))
 							}

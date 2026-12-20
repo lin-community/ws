@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.http
+import std.net
 import std.rand
 import std.testing
 
@@ -1025,4 +1026,172 @@ fun TestCloseCodeTopLevelAliases(t: ^testing.Test) {
 	t.Equal(POLICY_VIOLATION, CloseCode.POLICY_VIOLATION)
 	t.Equal(MESSAGE_TOO_BIG, CloseCode.MESSAGE_TOO_BIG)
 	t.Equal(INTERNAL_ERROR, CloseCode.INTERNAL_ERROR)
+}
+
+@Test
+fun TestMaskKeyPoolSliceConsumptionAndRefill(t: ^testing.Test) {
+	var state = MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
+	match NextMaskKeyInPool(var state) {
+		.None => {}
+		.Some(_) => t.Fail("empty mask key pool must not yield a key")
+	}
+
+	let buf: List[U8] = []
+	var i = 0
+	for i < MASK_KEY_POOL_BYTES {
+		buf.Push((i * 37 + 11 & 255) as U8)
+		i += 1
+	}
+	state.buffer = buf
+	state.pos = 0
+
+	var mismatch = false
+	var count = 0
+	for count < 1024 {
+		match NextMaskKeyInPool(var state) {
+			.Some(key) => {
+				let base = count * 4
+				if key[0] != buf[base] || key[1] != buf[base + 1] || key[2] != buf[base + 2] || key[3] != buf[base + 3] {
+					mismatch = true
+				}
+			}
+			.None => {
+				t.Fail("unexpected pool exhaustion at key " + I64ToString(count))
+				break
+			}
+		}
+		count += 1
+	}
+	t.Assert(!mismatch, "pool keys must be exact non-overlapping 4-byte slices in order")
+	match NextMaskKeyInPool(var state) {
+		.None => {}
+		.Some(_) => t.Fail("exhausted pool must not yield another key")
+	}
+
+	// Fewer than 4 remaining bytes cannot produce a key.
+	state.pos = MASK_KEY_POOL_BYTES - 3
+	match NextMaskKeyInPool(var state) {
+		.None => {}
+		.Some(_) => t.Fail("partial tail shorter than 4 bytes must not yield a key")
+	}
+
+	// Public generator transparently refills across multiple 4 KiB buffers and keeps producing keys.
+	let first = match GenerateMaskKeySecure() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("GenerateMaskKeySecure failed: " + e)
+			Array[U8, 4].Zero()
+		}
+	}
+	var sawDifferent = false
+	var calls = 0
+	for calls < 2050 {
+		match GenerateMaskKeySecure() {
+			.Ok(k) => {
+				if k[0] != first[0] || k[1] != first[1] || k[2] != first[2] || k[3] != first[3] {
+					sawDifferent = true
+				}
+			}
+			.Err(e) => {
+				t.Fail("GenerateMaskKeySecure failed after pool refill: " + e)
+				break
+			}
+		}
+		calls += 1
+	}
+	t.Assert(sawDifferent, "refilled mask key pool must produce distinct keys")
+}
+
+@When(BuildTarget.HAS_NET)
+fun NewTestConnWithClosedStream(t: ^testing.Test, isClient: Bool, readBuf: List[U8]) -> ?Conn {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e)
+			return .None
+		}
+	}
+	let port = listener.Port()
+	var stream = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			t.Fail("loopback connect failed: " + e)
+			return .None
+		}
+	}
+	stream.Close()
+	listener.Close()
+	let headers: Map[String, String] = [:]
+	.Some(Conn{
+		stream: stream
+		isClient: isClient
+		readBuf: readBuf
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: headers
+		path: "/test"
+		closed: false
+		closeSent: false
+	})
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSendFrameWriteFailureClosesConnection(t: ^testing.Test) {
+	var conn = match NewTestConnWithClosedStream(t, false, []) {
+		.Some(c) => c
+		.None => return
+	}
+	// Local validation errors must not close the connection.
+	if let .Ok(_) = conn.SendFrame(Frame.New(false, .Ping, [])) {
+		t.Fail("expected fragmented Ping validation error")
+	}
+	t.Assert(!conn.IsClosed(), "frame validation error must not mark connection closed")
+
+	// Transport write failure marks the connection closed.
+	match conn.SendFrame(Frame.Text("hello")) {
+		.Ok(_) => t.Fail("expected write failure on closed underlying stream")
+		.Err(_) => {}
+	}
+	t.Assert(conn.IsClosed(), "SendFrame write failure must mark connection closed")
+	if let .Ok(_) = conn.SendText("after-close") {
+		t.Fail("subsequent SendText must fail on closed connection")
+	}
+	if let .Ok(_) = conn.ReadEvent() {
+		t.Fail("subsequent ReadEvent must fail on closed connection")
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestPingPongSendFailureShutsDownConnection(t: ^testing.Test) {
+	// Valid masked client Ping frame queued in the read buffer.
+	var maskKey = Array[U8, 4].Zero()
+	maskKey[0] = 1 as U8
+	maskKey[1] = 2 as U8
+	maskKey[2] = 3 as U8
+	maskKey[3] = 4 as U8
+	let pingFrame = Frame.NewMasked(true, .Ping, maskKey, StringToBytes("hb"))
+	let pingWire = match EncodeFrame(pingFrame) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("failed to encode Ping frame: " + e)
+			return
+		}
+	}
+	var conn = match NewTestConnWithClosedStream(t, false, pingWire) {
+		.Some(c) => c
+		.None => return
+	}
+	match conn.ReadEvent() {
+		.Ok(_) => t.Fail("expected Pong write failure to surface as ReadEvent error")
+		.Err(_) => {}
+	}
+	t.Assert(conn.IsClosed(), "Pong send failure must close the connection")
+	if let .Ok(_) = conn.ReadEvent() {
+		t.Fail("connection must remain closed after Pong send failure")
+	}
 }
