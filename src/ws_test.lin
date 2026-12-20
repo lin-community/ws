@@ -1029,6 +1029,7 @@ fun TestCloseCodeTopLevelAliases(t: ^testing.Test) {
 }
 
 @Test
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
 fun TestMaskKeyPoolSliceConsumptionAndRefill(t: ^testing.Test) {
 	var state = MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
 	match NextMaskKeyInPool(var state) {
