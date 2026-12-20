@@ -106,26 +106,44 @@ def Opcode {
 	}
 }
 
+/// Default socket receive chunk size for WebSocket connections (bytes).
+pub const DEFAULT_RECV_CHUNK_BYTES: I64 = 4096
+
+const WS_SEND_CHUNK_BYTES: I64 = 65536
+const WS_COMPACT_THRESHOLD_BYTES: I64 = 65536
+const HANDSHAKE_CHUNK_BYTES: I64 = 4096
+
 /// Converts a `String` into a fresh `List[U8]` byte buffer.
 pub fun StringToBytes(s: String) -> List[U8] {
 	let out: List[U8] = []
-	var i = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	AppendStringBytes(out, s)
 	out
 }
 
-/// Converts a `List[U8]` byte buffer into a `String`.
-pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
+/// Appends raw bytes of `s` to `dst`.
+pub fun AppendStringBytes(dst: List[U8], s: String) {
 	var i = 0
-	for i < bytes.Len() {
+	for i < s.Len() {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+/// Converts `bytes[start..end]` into a `String`.
+pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > bytes.Len() { bytes.Len() } else { end }
+	for i < limit {
 		sb.AppendByte(bytes[i])
 		i += 1
 	}
 	sb.Build()
+}
+
+/// Converts a `List[U8]` byte buffer into a `String`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	BytesToStringRange(bytes, 0, bytes.Len())
 }
 
 fun CloneBytes(src: List[U8]) -> List[U8] {
@@ -198,15 +216,28 @@ pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
 	true
 }
 
-/// Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
-pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
-	let out: List[U8] = []
+/// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
+pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
+	let n = src.Len()
 	var i = 0
-	for i < payload.Len() {
-		out.Push(payload[i] ^ maskKey[i & 3])
+	for i < count {
+		let idx = start + i
+		if idx >= n { break }
+		dst.Push(src[idx] ^ maskKey[i & 3])
 		i += 1
 	}
+}
+
+/// Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
+pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) -> List[U8] {
+	let out: List[U8] = []
+	MaskInto(out, src, start, count, maskKey)
 	out
+}
+
+/// Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
+pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
+	MaskSlice(payload, 0, payload.Len(), maskKey)
 }
 
 // --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
@@ -635,25 +666,36 @@ def Frame {
 	}
 
 	/// Constructs a `Close` control frame with 2-byte big-endian `code` and UTF-8 `reason`.
-
 	pub fun Close(code: I64, reason: String) -> Frame ! String {
-		if !CloseCode.IsValidWireCode(code) {
-			return .Err("ws: invalid close code for wire transmission: " + I64ToString(code))
-		}
-		if !reason.IsValidUtf8() { return .Err("ws: close reason must be valid UTF-8") }
-		if 2 + reason.Len() > 125 {
-			return .Err("ws: close control frame payload exceeds 125 bytes")
-		}
-		let payload: List[U8] = []
-		payload.Push((code >> 8 & 0xFF) as U8)
-		payload.Push((code & 0xFF) as U8)
-		var i = 0
-		for i < reason.Len() {
-			payload.Push(reason.ByteAt(i))
-			i += 1
-		}
+		let payload = try BuildClosePayload(code, reason)
 		.Ok(Frame.New(true, .Close, payload))
 	}
+}
+
+/// Validates and builds a RFC 6455 Close control frame payload (`2-byte code + UTF-8 reason`).
+pub fun BuildClosePayload(code: I64, reason: String) -> List[U8] ! String {
+	if !CloseCode.IsValidWireCode(code) {
+		return .Err("ws: invalid close code for wire transmission: " + I64ToString(code))
+	}
+	if !reason.IsValidUtf8() { return .Err("ws: close reason must be valid UTF-8") }
+	if 2 + reason.Len() > 125 {
+		return .Err("ws: close control frame payload exceeds 125 bytes")
+	}
+	let payload: List[U8] = []
+	payload.Push((code >> 8 & 0xFF) as U8)
+	payload.Push((code & 0xFF) as U8)
+	AppendStringBytes(payload, reason)
+	.Ok(payload)
+}
+
+/// Builds the 2-byte echo payload for a Close reply, or an empty payload for no-status/invalid codes.
+pub fun BuildCloseReplyPayload(code: I64) -> List[U8] {
+	let payload: List[U8] = []
+	if code != CloseCode.NO_STATUS_RCVD && CloseCode.IsValidWireCode(code) {
+		payload.Push((code >> 8 & 0xFF) as U8)
+		payload.Push((code & 0xFF) as U8)
+	}
+	payload
 }
 
 fun ValidateClosePayload(payload: List[U8]) -> Unit ! String {
@@ -671,8 +713,8 @@ fun ValidateClosePayload(payload: List[U8]) -> Unit ! String {
 	.Ok(.())
 }
 
-/// Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
-pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
+/// Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
+pub fun EncodeFrameHeader(frame: Frame) -> List[U8] ! String {
 	let n = frame.payload.Len()
 	if frame.opcode.IsControl() {
 		if !frame.fin {
@@ -714,31 +756,43 @@ pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
 		out.Push(frame.maskKey[1])
 		out.Push(frame.maskKey[2])
 		out.Push(frame.maskKey[3])
-		var i = 0
-		for i < n {
-			out.Push(frame.payload[i] ^ frame.maskKey[i & 3])
-			i += 1
-		}
-	} else {
-		var i = 0
-		for i < n {
-			out.Push(frame.payload[i])
-			i += 1
-		}
 	}
 	.Ok(out)
 }
 
-/// Incrementally parses a single RFC 6455 frame from `buf`:
-/// - Returns `.Ok(.None)` when `buf` contains an incomplete frame prefix and needs more bytes.
-/// - Returns `.Ok(.Some(.(frame, consumedBytes)))` when a full valid frame is decoded (with `frame.payload` unmasked).
-/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
-pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
-	let bufLen = buf.Len()
-	if bufLen < 2 { return .Ok(.None) }
+/// Returns the RFC 6455 wire payload bytes for `frame` (masked copy when `frame.masked`, otherwise `frame.payload`).
+pub fun EncodeFramePayload(frame: Frame) -> List[U8] {
+	if frame.masked {
+		return MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey)
+	}
+	frame.payload
+}
 
-	let b0 = buf[0] as I64
-	let b1 = buf[1] as I64
+/// Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
+pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
+	let header = try EncodeFrameHeader(frame)
+	let payload = EncodeFramePayload(frame)
+	let out: List[U8] = header
+	var i = 0
+	for i < payload.Len() {
+		out.Push(payload[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
+/// - Returns `.Ok(.None)` when `buf[offset..]` contains an incomplete frame prefix and needs more bytes.
+/// - Returns `.Ok(.Some(.(frame, nextOffset)))` when a full valid frame is decoded (with `frame.payload` unmasked).
+/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
+pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
+	let bufLen = buf.Len()
+	if offset < 0 || offset > bufLen { return .Err("ws: invalid decode offset") }
+	let avail = bufLen - offset
+	if avail < 2 { return .Ok(.None) }
+
+	let b0 = buf[offset] as I64
+	let b1 = buf[offset + 1] as I64
 	let fin = b0 & 0x80 != 0
 	let rsv = b0 & 0x70
 	if rsv != 0 {
@@ -772,21 +826,21 @@ pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) ->
 	var headerLen: I64 = 2
 	var payloadLen: I64 = len7
 	if len7 == 126 {
-		if bufLen < 4 { return .Ok(.None) }
-		payloadLen = buf[2] as I64 << 8 | buf[3] as I64
+		if avail < 4 { return .Ok(.None) }
+		payloadLen = buf[offset + 2] as I64 << 8 | buf[offset + 3] as I64
 		if payloadLen < 126 {
 			return .Err("ws: non-minimal 16-bit payload length encoding")
 		}
 		headerLen = 4
 	} else if len7 == 127 {
-		if bufLen < 10 { return .Ok(.None) }
-		if buf[2] & 0x80 as U8 != 0 as U8 {
+		if avail < 10 { return .Ok(.None) }
+		if buf[offset + 2] & 0x80 as U8 != 0 as U8 {
 			return .Err("ws: 64-bit payload length MSB must be 0")
 		}
 		var len64: U64 = 0 as U64
 		var k = 0
 		for k < 8 {
-			len64 = len64 << 8 as U64 | buf[2 + k] as U64
+			len64 = len64 << 8 as U64 | buf[offset + 2 + k] as U64
 			k += 1
 		}
 		payloadLen = len64 as I64
@@ -805,31 +859,18 @@ pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) ->
 		return .Err("ws: frame length overflow")
 	}
 	let totalLen = headerLen + maskLen + payloadLen
-	if bufLen < totalLen { return .Ok(.None) }
+	if avail < totalLen { return .Ok(.None) }
 
 	var maskKey = Array[U8, 4].Zero()
 	if masked {
-		maskKey[0] = buf[headerLen]
-		maskKey[1] = buf[headerLen + 1]
-		maskKey[2] = buf[headerLen + 2]
-		maskKey[3] = buf[headerLen + 3]
+		maskKey[0] = buf[offset + headerLen]
+		maskKey[1] = buf[offset + headerLen + 1]
+		maskKey[2] = buf[offset + headerLen + 2]
+		maskKey[3] = buf[offset + headerLen + 3]
 	}
 
-	let payloadOff = headerLen + maskLen
-	let payload: List[U8] = []
-	if masked {
-		var i = 0
-		for i < payloadLen {
-			payload.Push(buf[payloadOff + i] ^ maskKey[i & 3])
-			i += 1
-		}
-	} else {
-		var i = 0
-		for i < payloadLen {
-			payload.Push(buf[payloadOff + i])
-			i += 1
-		}
-	}
+	let payloadOff = offset + headerLen + maskLen
+	let payload = if masked { MaskSlice(buf, payloadOff, payloadLen, maskKey) } else { SliceBytes(buf, payloadOff, payloadOff + payloadLen) }
 
 	if opcode == .Close {
 		try ValidateClosePayload(payload)
@@ -842,7 +883,19 @@ pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) ->
 		maskKey: maskKey
 		payload: payload
 	}
-	.Ok(.Some(.(frame, totalLen)))
+	.Ok(.Some(.(frame, offset + totalLen)))
+}
+
+/// Incrementally parses a single RFC 6455 frame from `buf`:
+/// - Returns `.Ok(.None)` when `buf` contains an incomplete frame prefix and needs more bytes.
+/// - Returns `.Ok(.Some(.(frame, consumedBytes)))` when a full valid frame is decoded (with `frame.payload` unmasked).
+/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
+pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
+	match DecodeFrameAt(buf, 0, requireMasked, maxPayloadBytes) {
+		.Ok(.None) => .Ok(.None)
+		.Ok(.Some(pair)) => .Ok(.Some(.(pair.0, pair.1)))
+		.Err(e) => .Err(e)
+	}
 }
 
 // --- RFC 6455 §5.4 Fragmentation Reassembly & Message Events ---
@@ -1082,45 +1135,67 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 
 @When(BuildTarget.HAS_NET)
 fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
+	if data.Len() == 0 { return .Ok(.()) }
 	var offset = 0
 	for offset < data.Len() {
-		let sent = try stream.Send(data.Slice(offset, data.Len()))
+		let chunk = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
+		let sent = try stream.Send(chunk)
 		if sent <= 0 { return .Err("ws: socket closed during write") }
 		offset += sent
 	}
 	.Ok(.())
 }
 
+/// Sends raw bytes over `stream` in bounded chunks, avoiding a full-frame String copy for large payloads.
+@When(BuildTarget.HAS_NET)
+fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! String {
+	let total = data.Len()
+	if total == 0 { return .Ok(.()) }
+	var pos: I64 = 0
+	for pos < total {
+		let end = if pos + WS_SEND_CHUNK_BYTES < total { pos + WS_SEND_CHUNK_BYTES } else { total }
+		let chunk = BytesToStringRange(data, pos, end)
+		try SendAllString(stream, chunk)
+		pos = end
+	}
+	.Ok(.())
+}
+
+fun FindCrlfCrlfAt(buf: List[U8], fromPos: I64) -> I64 {
+	let n = buf.Len()
+	var i = if fromPos < 0 { 0 } else { fromPos }
+	let limit = n - 4
+	for i <= limit {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
 @When(BuildTarget.HAS_NET)
 fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
-	var wire = ""
-	for wire.Len() <= maxHeaderBytes {
-		let chunk = try stream.Recv(4096)
+	let buf: List[U8] = []
+	var scanPos: I64 = 0
+	for buf.Len() <= maxHeaderBytes {
+		let chunk = try stream.Recv(HANDSHAKE_CHUNK_BYTES)
 		if chunk.Len() == 0 {
 			return .Err("ws: connection closed before HTTP handshake completed")
 		}
-		wire += chunk
-		let sep = wire.IndexOf("\r\n\r\n")
+		AppendStringBytes(buf, chunk)
+		let sep = FindCrlfCrlfAt(buf, scanPos)
 		if sep >= 0 {
 			if sep + 4 > maxHeaderBytes {
 				return .Err("ws: HTTP handshake headers exceed size limit")
 			}
-			let headBlock = wire.Slice(0, sep + 4)
-			let tail = wire.Slice(sep + 4, wire.Len())
-			return .Ok(.(headBlock, StringToBytes(tail)))
+			let headBlock = BytesToStringRange(buf, 0, sep + 4)
+			let tail = SliceBytes(buf, sep + 4, buf.Len())
+			return .Ok(.(headBlock, tail))
 		}
+		scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
 	}
 	.Err("ws: HTTP handshake headers exceed size limit")
-}
-
-@When(BuildTarget.HAS_NET)
-fun DropPrefixBytes(buf: List[U8], count: I64) -> List[U8] {
-	if count <= 0 { return buf }
-	if count >= buf.Len() {
-		let empty: List[U8] = []
-		return empty
-	}
-	SliceBytes(buf, count, buf.Len())
 }
 
 /// A live RFC 6455 WebSocket client or server connection backed by `std.net.TcpStream`.
@@ -1130,8 +1205,10 @@ pub struct Conn {
 	pub isClient: Bool
 	rng: rand.Rng
 	readBuf: List[U8]
+	readPos: I64
 	assembler: Assembler
 	pub maxFrameBytes: I64
+	pub recvChunkBytes: I64
 	headers: Map[String, String]
 	path: String
 	closed: Bool
@@ -1171,17 +1248,53 @@ def Conn {
 	}
 
 	/// Returns `true` if the connection has been closed.
-
 	pub fun IsClosed(self) -> Bool {
 		self.closed
 	}
 
-	/// Encodes and writes a raw `Frame` over the underlying `TcpStream`.
+	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
+	pub fun WithRecvChunkBytes(self, chunkBytes: I64) -> Conn {
+		var copy = self
+		copy.recvChunkBytes = if chunkBytes > 0 { chunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
+		copy
+	}
 
+	fun CompactReadBuf(var self) {
+		let pos = self.readPos
+		if pos <= 0 { return }
+		let total = self.readBuf.Len()
+		if pos >= total {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		if pos >= WS_COMPACT_THRESHOLD_BYTES || pos * 2 >= total {
+			self.readBuf = SliceBytes(self.readBuf, pos, total)
+			self.readPos = 0
+		}
+	}
+
+	/// Encodes and writes a raw `Frame` over the underlying `TcpStream`.
 	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
 		if self.closed { return .Err("ws: connection is closed") }
-		let wire = try EncodeFrame(frame)
-		SendAllString(self.stream, BytesToString(wire))
+		let header = try EncodeFrameHeader(frame)
+		try SendAllBytesTcp(self.stream, header)
+		if frame.payload.Len() > 0 {
+			if frame.masked {
+				let masked = MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey)
+				try SendAllBytesTcp(self.stream, masked)
+			} else {
+				try SendAllBytesTcp(self.stream, frame.payload)
+			}
+		}
+		.Ok(.())
+	}
+
+	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
+		if self.closed || self.closeSent { return .Ok(.()) }
+		self.closeSent = true
+		let frame = self.BuildOutgoingFrame(.Close, payload)
+		self.SendFrame(frame)
 	}
 
 	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
@@ -1216,18 +1329,11 @@ def Conn {
 	}
 
 	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
-
 	pub fun Close(var self, code: I64, reason: String) -> Unit ! String {
 		let unmaskedClose = try Frame.Close(code, reason)
-		if !self.closed && !self.closeSent {
-			let frame = self.BuildOutgoingFrame(.Close, unmaskedClose.payload)
-			self.closeSent = true
-			let res = self.SendFrame(frame)
-			self.Shutdown()
-			return res
-		}
+		let res = self.SendCloseOnce(unmaskedClose.payload)
 		self.Shutdown()
-		.Ok(.())
+		res
 	}
 
 	/// Immediately closes the underlying `TcpStream` without sending a close frame.
@@ -1248,12 +1354,8 @@ def Conn {
 			} else {
 				CloseCode.PROTOCOL_ERROR
 			}
-			let payload: List[U8] = [(code >> 8 & 0xFF) as U8, (code & 0xFF) as U8]
-			let frame = self.BuildOutgoingFrame(.Close, payload)
-			self.closeSent = true
-			if let .Ok(wire) = EncodeFrame(frame) {
-				_ = SendAllString(self.stream, BytesToString(wire))
-			}
+			let payload = BuildCloseReplyPayload(code)
+			_ = self.SendCloseOnce(payload)
 		}
 		self.Shutdown()
 	}
@@ -1265,7 +1367,7 @@ def Conn {
 	pub fun ReadEvent(var self) -> Event ! String {
 		if self.closed { return .Err("ws: connection is closed") }
 		for {
-			let decoded = match DecodeFrame(self.readBuf, !self.isClient, self.maxFrameBytes) {
+			let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
 				.Ok(v) => v
 				.Err(e) => {
 					self.FailProtocol(e)
@@ -1275,8 +1377,8 @@ def Conn {
 			match decoded {
 				.Some(pair) => {
 					let frame = pair.0
-					let consumed = pair.1
-					self.readBuf = DropPrefixBytes(self.readBuf, consumed)
+					self.readPos = pair.1
+					self.CompactReadBuf()
 					let maybeEv = match self.assembler.Feed(frame) {
 						.Ok(v) => v
 						.Err(e) => {
@@ -1294,16 +1396,8 @@ def Conn {
 							}
 							.Close(code, reason) => {
 								if !self.closeSent {
-									let replyPayload: List[U8] = []
-									if code != CloseCode.NO_STATUS_RCVD && CloseCode.IsValidWireCode(code) {
-										replyPayload.Push((code >> 8 & 0xFF) as U8)
-										replyPayload.Push((code & 0xFF) as U8)
-									}
-									let reply = self.BuildOutgoingFrame(.Close, replyPayload)
-									self.closeSent = true
-									if let .Ok(wire) = EncodeFrame(reply) {
-										_ = SendAllString(self.stream, BytesToString(wire))
-									}
+									let replyPayload = BuildCloseReplyPayload(code)
+									_ = self.SendCloseOnce(replyPayload)
 								}
 								self.Shutdown()
 								return .Ok(Event.Close(code, reason))
@@ -1313,7 +1407,12 @@ def Conn {
 					}
 				}
 				.None => {
-					let chunk = match self.stream.Recv(4096) {
+					if self.readPos > 0 {
+						self.readBuf = SliceBytes(self.readBuf, self.readPos, self.readBuf.Len())
+						self.readPos = 0
+					}
+					let chunkSize = if self.recvChunkBytes > 0 { self.recvChunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
+					let chunk = match self.stream.Recv(chunkSize) {
 						.Ok(c) => c
 						.Err(e) => {
 							self.Shutdown()
@@ -1324,11 +1423,7 @@ def Conn {
 						self.Shutdown()
 						return .Err("ws: unexpected EOF on WebSocket stream")
 					}
-					var i = 0
-					for i < chunk.Len() {
-						self.readBuf.Push(chunk.ByteAt(i))
-						i += 1
-					}
+					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}
@@ -1371,8 +1466,10 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 		isClient: true
 		rng: rng
 		readBuf: headPair.1
+		readPos: 0
 		assembler: Assembler.New()
 		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
 		headers: respHeaders
 		path: u.path
 		closed: false
@@ -1428,8 +1525,10 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 		isClient: false
 		rng: rand.Rng.New()
 		readBuf: headPair.1
+		readPos: 0
 		assembler: Assembler.New()
 		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
 		headers: req.headers
 		path: req.path
 		closed: false

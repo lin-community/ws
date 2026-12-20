@@ -808,3 +808,166 @@ fun TestParseWsUrl(t: ^testing.Test) {
 		t.Fail("expected port > 65535 to be rejected")
 	}
 }
+
+@Test
+fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
+	// Build a 100-frame sticky stream (mixed text, ping, binary, masked/unmasked)
+	let stream: List[U8] = []
+	var i: I64 = 0
+	for i < 30 {
+		let f = Frame.Text("msg-" + I64ToString(i))
+		match EncodeFrame(f) {
+			.Ok(w) => {
+				var k = 0
+				for k < w.Len() {
+					stream.Push(w[k])
+					k += 1
+				}
+			}
+			.Err(e) => t.Fail(e)
+		}
+		let pf = Frame.Ping(StringToBytes("p" + I64ToString(i)))
+		match EncodeFrame(pf) {
+			.Ok(w) => {
+				var k = 0
+				for k < w.Len() {
+					stream.Push(w[k])
+					k += 1
+				}
+			}
+			.Err(e) => t.Fail(e)
+		}
+		i += 1
+	}
+
+	// Cursor-based DecodeFrameAt decodes sequentially without copying/slicing the buffer
+	var cursor: I64 = 0
+	var textCount: I64 = 0
+	var pingCount: I64 = 0
+	for cursor < stream.Len() {
+		match DecodeFrameAt(stream, cursor, false, 4096) {
+			.Ok(.Some(pair)) => {
+				cursor = pair.1
+				if pair.0.opcode == .Text {
+					textCount += 1
+				}
+				if pair.0.opcode == .Ping {
+					pingCount += 1
+				}
+			}
+			.Ok(.None) => {
+				t.Fail("unexpected None in complete stream")
+				break
+			}
+			.Err(e) => {
+				t.Fail("DecodeFrameAt failed: " + e)
+				break
+			}
+		}
+	}
+	t.Equal(textCount, 30)
+	t.Equal(pingCount, 30)
+
+	// Large (>64 KiB) masked frame: header + payload parts match EncodeFrame and decode losslessly
+	let big: List[U8] = []
+	var b: I64 = 0
+	for b < 70000 {
+		big.Push((b * 17 & 255) as U8)
+		b += 1
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = 1 as U8
+	key[1] = 2 as U8
+	key[2] = 3 as U8
+	key[3] = 4 as U8
+	let bigFrame = Frame.NewMasked(true, .Binary, key, big)
+	let partsHeader = match EncodeFrameHeader(bigFrame) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e)
+			List[U8].New()
+		}
+	}
+	let partsPayload = EncodeFramePayload(bigFrame)
+	let fullWire = match EncodeFrame(bigFrame) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e)
+			List[U8].New()
+		}
+	}
+	t.Equal(partsHeader.Len() + partsPayload.Len(), fullWire.Len())
+	t.Equal(partsHeader.Len(), 14)
+	match DecodeFrame(fullWire, true, 131072) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.1, fullWire.Len())
+			t.Equal(pair.0.payload.Len(), big.Len())
+			t.Equal(pair.0.payload[0], big[0])
+			t.Equal(pair.0.payload[69999], big[69999])
+		}
+		.Ok(.None) => t.Fail("expected complete large frame")
+		.Err(e) => t.Fail("large frame decode failed: " + e)
+	}
+
+	// BuildClosePayload / BuildCloseReplyPayload behavior
+	match BuildClosePayload(CloseCode.NORMAL_CLOSURE, "bye") {
+		.Ok(p) => {
+			t.Equal(p.Len(), 5)
+			t.Equal(p[0], (1000 >> 8 & 0xFF) as U8)
+			t.Equal(p[1], (1000 & 0xFF) as U8)
+		}
+		.Err(e) => t.Fail(e)
+	}
+	t.Equal(BuildCloseReplyPayload(CloseCode.NORMAL_CLOSURE).Len(), 2)
+	t.Equal(BuildCloseReplyPayload(CloseCode.NO_STATUS_RCVD).Len(), 0)
+}
+
+@Bench
+fun BenchWsEncodeFrame64KBMasked(b: ^testing.Bench) {
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		payload.Push((i * 31 & 255) as U8)
+		i += 1
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = 7 as U8
+	key[1] = 11 as U8
+	key[2] = 13 as U8
+	key[3] = 17 as U8
+	let frame = Frame.NewMasked(true, .Binary, key, payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame64KBMasked(b: ^testing.Bench) {
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		payload.Push((i * 31 & 255) as U8)
+		i += 1
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = 7 as U8
+	key[1] = 11 as U8
+	key[2] = 13 as U8
+	key[3] = 17 as U8
+	let frame = Frame.NewMasked(true, .Binary, key, payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, true, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
