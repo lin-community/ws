@@ -5,10 +5,10 @@ Pure-Lin RFC 6455 WebSocket wire frame codec, opening handshake verifier, messag
 ## Features
 
 - **Zero dependencies**: 100% pure Lin including general FIPS 180-4 SHA-1 (`Sha1Bytes`, `Sha1Hex`) and RFC 6455 §4.2.2 `Sec-WebSocket-Accept` derivation (`ComputeAcceptKey`).
-- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey`), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgrader (`UpgradeRequest`, `UpgradeRequestWithProtocol`).
+- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgrader (`UpgradeRequest`, `UpgradeRequestWithProtocol`).
 - **Streaming Wire Frame Codec**: `EncodeFrame` and incremental partial-buffer `DecodeFrame` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths, symmetric 32-bit XOR client masking, and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
 - **Fragmentation State Machine (`Assembler`)**: Reassembles multi-frame `Text` and `Binary` messages across `Continuation` frames while allowing interleaved `Ping` / `Pong` / `Close` control frames per RFC 6455 §5.4 and validating RFC 3629 UTF-8 across fragment boundaries.
-- **`std.net.TcpStream` Client & Server (`Conn`)**: `Connect`, `ConnectWithHeaders`, and `AcceptStream` with `SendText`, `SendBinary`, `SendPing`, `SendPong`, `Close`, and `ReadEvent` (with automatic `Pong` replies to incoming `Ping` frames).
+- **`std.net.TcpStream` Client & Server (`Conn`)**: `Connect`, `ConnectWithHeaders`, and `AcceptStream` with `SendText`, `SendBinary`, `SendPing`, `SendPong`, `Close`, and `ReadEvent` (with automatic `Pong` replies to incoming `Ping` frames). Client masking keys are drawn from the OS CSPRNG (`GenerateMaskKeySecure`) with no predictable-PRNG fallback.
 
 ## Installation
 

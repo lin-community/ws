@@ -240,6 +240,26 @@ pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
 	MaskSlice(payload, 0, payload.Len(), maskKey)
 }
 
+/// Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
+///
+/// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
+	let raw = match rand.RandomBytes(4) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+	}
+	if raw.Len() != 4 {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = raw[0]
+	key[1] = raw[1]
+	key[2] = raw[2]
+	key[3] = raw[3]
+	.Ok(key)
+}
+
 // --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
 
 fun Sha1Rotl32(x: U64, n: U64) -> U64 {
@@ -373,6 +393,9 @@ pub fun ComputeAcceptKey(clientKey: String) -> String ! String {
 }
 
 /// Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
+///
+/// `rng` is caller-supplied (deterministic or custom); production client handshakes should use
+/// `GenerateClientKeySecure`, which draws from the OS CSPRNG.
 pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 	let hi = rng.NextU64()
 	let lo = rng.NextU64()
@@ -390,6 +413,22 @@ pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 		j += 1
 	}
 	encoding.Base64Encode(sb.Build())
+}
+
+/// Generates a cryptographically secure 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key`
+/// from the OS CSPRNG (`std.rand.RandomBytes`).
+///
+/// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+pub fun GenerateClientKeySecure() -> String ! String {
+	let raw = match rand.RandomBytes(16) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for Sec-WebSocket-Key: " + e.ToString())
+	}
+	if raw.Len() != 16 {
+		return .Err("ws: CSPRNG returned insufficient bytes for Sec-WebSocket-Key")
+	}
+	.Ok(encoding.Base64Encode(BytesToString(raw)))
 }
 
 fun StripCrLf(s: String) -> String {
@@ -1205,7 +1244,6 @@ fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struc
 pub struct Conn {
 	stream: net.TcpStream
 	pub isClient: Bool
-	rng: rand.Rng
 	readBuf: List[U8]
 	readPos: I64
 	assembler: Assembler
@@ -1219,22 +1257,12 @@ pub struct Conn {
 
 @When(BuildTarget.HAS_NET)
 def Conn {
-	fun NextMaskKey(var self) -> Array[U8, 4] {
-		let r = self.rng.NextU64()
-		var key = Array[U8, 4].Zero()
-		key[0] = (r >> 24 as U64 & 0xFF as U64) as U8
-		key[1] = (r >> 16 as U64 & 0xFF as U64) as U8
-		key[2] = (r >> 8 as U64 & 0xFF as U64) as U8
-		key[3] = (r & 0xFF as U64) as U8
-		key
-	}
-
-	fun BuildOutgoingFrame(var self, opcode: Opcode, payload: List[U8]) -> Frame {
+	fun BuildOutgoingFrame(var self, opcode: Opcode, payload: List[U8]) -> Frame ! String {
 		if self.isClient {
-			let key = self.NextMaskKey()
-			return Frame.NewMasked(true, opcode, key, payload)
+			let key = try GenerateMaskKeySecure()
+			return .Ok(Frame.NewMasked(true, opcode, key, payload))
 		}
-		Frame.New(true, opcode, payload)
+		.Ok(Frame.New(true, opcode, payload))
 	}
 
 	/// Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
@@ -1294,8 +1322,8 @@ def Conn {
 
 	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
 		if self.closed || self.closeSent { return .Ok(.()) }
+		let frame = try self.BuildOutgoingFrame(.Close, payload)
 		self.closeSent = true
-		let frame = self.BuildOutgoingFrame(.Close, payload)
 		self.SendFrame(frame)
 	}
 
@@ -1305,28 +1333,28 @@ def Conn {
 		if !text.IsValidUtf8() {
 			return .Err("ws: SendText payload must be valid UTF-8")
 		}
-		let frame = self.BuildOutgoingFrame(.Text, StringToBytes(text))
+		let frame = try self.BuildOutgoingFrame(.Text, StringToBytes(text))
 		self.SendFrame(frame)
 	}
 
 	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
 
 	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! String {
-		let frame = self.BuildOutgoingFrame(.Binary, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Binary, CloneBytes(payload))
 		self.SendFrame(frame)
 	}
 
 	/// Sends a `Ping` control frame (`<= 125` bytes).
 
 	pub fun SendPing(var self, payload: List[U8]) -> Unit ! String {
-		let frame = self.BuildOutgoingFrame(.Ping, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Ping, CloneBytes(payload))
 		self.SendFrame(frame)
 	}
 
 	/// Sends a `Pong` control frame (`<= 125` bytes).
 
 	pub fun SendPong(var self, payload: List[U8]) -> Unit ! String {
-		let frame = self.BuildOutgoingFrame(.Pong, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Pong, CloneBytes(payload))
 		self.SendFrame(frame)
 	}
 
@@ -1440,10 +1468,9 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 	if u.scheme != "ws" {
 		return .Err("ws: Connect only supports ws:// over plain std.net.TcpStream")
 	}
+	let key = try GenerateClientKeySecure()
 	let ip = try net.ResolveHost(u.host)
 	var stream = try net.TcpStream.Connect(ip, u.port)
-	var rng = rand.Rng.New()
-	let key = GenerateClientKey(var rng)
 	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, subprotocol, extraHeaders)
 	if let .Err(e) = SendAllString(stream, reqWire) {
 		stream.Close()
@@ -1466,7 +1493,6 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 	.Ok(Conn{
 		stream: stream
 		isClient: true
-		rng: rng
 		readBuf: headPair.1
 		readPos: 0
 		assembler: Assembler.New()
@@ -1525,7 +1551,6 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 	.Ok(Conn{
 		stream: stream
 		isClient: false
-		rng: rand.Rng.New()
 		readBuf: headPair.1
 		readPos: 0
 		assembler: Assembler.New()
