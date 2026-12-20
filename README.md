@@ -109,10 +109,10 @@ pub fun Main() -> I64 {
 	}
 	Println(accept) // s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 
-	var asm = ws.Assembler.New()
-	_ = asm.Feed(ws.Frame.New(false, .Text, ws.StringToBytes("Hello, ")))
-	_ = asm.Feed(ws.Frame.Ping(ws.StringToBytes("heartbeat")))
-	if let .Ok(.Some(.Text(msg))) = asm.Feed(ws.Frame.New(true, .Continuation, ws.StringToBytes("Lin!"))) {
+	var assembler = ws.Assembler.New()
+	_ = assembler.Feed(ws.Frame.New(false, .Text, ws.StringToBytes("Hello, ")))
+	_ = assembler.Feed(ws.Frame.Ping(ws.StringToBytes("heartbeat")))
+	if let .Ok(.Some(.Text(msg))) = assembler.Feed(ws.Frame.New(true, .Continuation, ws.StringToBytes("Lin!"))) {
 		Println(msg) // Hello, Lin!
 	}
 	0

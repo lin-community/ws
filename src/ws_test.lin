@@ -83,6 +83,7 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 	t.Assert(!rawReq.Contains("\r\nInjected:"), "CRLF header injection must be sanitized")
 
 	let parsedReq = match http.ParseRequest(rawReq) {
+
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e)
@@ -94,19 +95,23 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 			}
 		}
 	}
+
 	t.Equal(parsedReq.method, "GET")
 	t.Equal(parsedReq.path, "/rooms/general?lang=lin")
 
 	let rawResp = match UpgradeRequestWithProtocol(parsedReq, "chat.v1") {
+
 		.Ok(resp) => resp
 		.Err(e) => {
 			t.Fail(e)
 			""
 		}
 	}
+
 	t.Assert(rawResp.StartsWith("HTTP/1.1 101 Switching Protocols\r\n"), "expected 101 status line")
 
 	let respHeaders = match ValidateServerHandshake(rawResp, key) {
+
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail(e)
@@ -114,6 +119,7 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 			empty
 		}
 	}
+
 	t.Equal(respHeaders.GetOr("upgrade", ""), "websocket")
 	t.Equal(respHeaders.GetOr("sec-websocket-accept", ""), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
 	t.Equal(respHeaders.GetOr("sec-websocket-protocol", ""), "chat.v1")
@@ -373,14 +379,19 @@ fun TestIncrementalPartialBufferAndConcatenatedDecode(t: ^testing.Test) {
 	}
 
 	let w1: List[U8] = match EncodeFrame(f1) {
+
 		.Ok(b) => b
 		.Err(_) => List[U8].New()
 	}
+
 	let w2: List[U8] = match EncodeFrame(f2) {
+
 		.Ok(b) => b
 		.Err(_) => List[U8].New()
 	}
+
 	let w3: List[U8] = match EncodeFrame(f3) {
+
 		.Ok(b) => b
 		.Err(_) => List[U8].New()
 	}
@@ -529,8 +540,8 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 	}
 	match DecodeFrame(emptyWire, false, 1024) {
 		.Ok(.Some(pair)) => {
-			var asm = Assembler.New()
-			match asm.Feed(pair.0) {
+			var assembler = Assembler.New()
+			match assembler.Feed(pair.0) {
 				.Ok(.Some(.Close(code, reason))) => {
 					t.Equal(code, CloseCode.NO_STATUS_RCVD)
 					t.Equal(reason, "")
@@ -555,8 +566,8 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 	}
 	match DecodeFrame(cleanWire, false, 1024) {
 		.Ok(.Some(pair)) => {
-			var asm = Assembler.New()
-			match asm.Feed(pair.0) {
+			var assembler = Assembler.New()
+			match assembler.Feed(pair.0) {
 				.Ok(.Some(.Close(code, reason))) => {
 					t.Equal(code, CloseCode.GOING_AWAY)
 					t.Equal(reason, "shutting down")
@@ -606,7 +617,7 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 
 @Test
 fun TestFragmentationAssemblerWithInterleavedControlFrames(t: ^testing.Test) {
-	var asm = Assembler.New()
+	var assembler = Assembler.New()
 	let fullMsg = "Lin WebSocket 你好🚀!"
 	let allBytes = StringToBytes(fullMsg)
 	// Split right inside the 3-byte UTF-8 sequence for '你' and 4-byte UTF-8 sequence for '🚀'
@@ -615,37 +626,37 @@ fun TestFragmentationAssemblerWithInterleavedControlFrames(t: ^testing.Test) {
 	let part3 = SliceBytesForTest(allBytes, 22, allBytes.Len())
 
 	// Fragment 1: Text, FIN=false
-	match asm.Feed(Frame.New(false, .Text, part1)) {
-		.Ok(.None) => t.Assert(asm.IsFragmented(), "assembler should be mid-fragmentation")
+	match assembler.Feed(Frame.New(false, .Text, part1)) {
+		.Ok(.None) => t.Assert(assembler.IsFragmented(), "assembler should be mid-fragmentation")
 		_ => t.Fail("expected .Ok(.None) on initial fragment")
 	}
 
 	// Interleaved Ping mid-fragmentation!
-	match asm.Feed(Frame.Ping(StringToBytes("hb-1"))) {
+	match assembler.Feed(Frame.Ping(StringToBytes("hb-1"))) {
 		.Ok(.Some(.Ping(p))) => {
 			t.Equal(BytesToString(p), "hb-1")
-			t.Assert(asm.IsFragmented(), "interleaved Ping must preserve fragmentation state")
+			t.Assert(assembler.IsFragmented(), "interleaved Ping must preserve fragmentation state")
 		}
 		_ => t.Fail("expected interleaved Event.Ping")
 	}
 
 	// Fragment 2: Continuation, FIN=false
-	match asm.Feed(Frame.New(false, .Continuation, part2)) {
-		.Ok(.None) => t.Assert(asm.IsFragmented(), "assembler should remain mid-fragmentation")
+	match assembler.Feed(Frame.New(false, .Continuation, part2)) {
+		.Ok(.None) => t.Assert(assembler.IsFragmented(), "assembler should remain mid-fragmentation")
 		_ => t.Fail("expected .Ok(.None) on intermediate continuation fragment")
 	}
 
 	// Interleaved Pong mid-fragmentation!
-	match asm.Feed(Frame.Pong(StringToBytes("hb-1"))) {
+	match assembler.Feed(Frame.Pong(StringToBytes("hb-1"))) {
 		.Ok(.Some(.Pong(p))) => t.Equal(BytesToString(p), "hb-1")
 		_ => t.Fail("expected interleaved Event.Pong")
 	}
 
 	// Fragment 3: Continuation, FIN=true -> completes UTF-8 validation & emits Event.Text!
-	match asm.Feed(Frame.New(true, .Continuation, part3)) {
+	match assembler.Feed(Frame.New(true, .Continuation, part3)) {
 		.Ok(.Some(.Text(s))) => {
 			t.Equal(s, fullMsg)
-			t.Assert(!asm.IsFragmented(), "assembler should reset after final fragment")
+			t.Assert(!assembler.IsFragmented(), "assembler should reset after final fragment")
 		}
 		_ => t.Fail("expected completed Event.Text")
 	}
@@ -654,9 +665,9 @@ fun TestFragmentationAssemblerWithInterleavedControlFrames(t: ^testing.Test) {
 	let b1: List[U8] = [0xFF as U8, 0x00 as U8]
 	let b2: List[U8] = []
 	let b3: List[U8] = [0xFE as U8, 0x80 as U8]
-	_ = asm.Feed(Frame.New(false, .Binary, b1))
-	_ = asm.Feed(Frame.New(false, .Continuation, b2))
-	match asm.Feed(Frame.New(true, .Continuation, b3)) {
+	_ = assembler.Feed(Frame.New(false, .Binary, b1))
+	_ = assembler.Feed(Frame.New(false, .Continuation, b2))
+	match assembler.Feed(Frame.New(true, .Continuation, b3)) {
 		.Ok(.Some(.Binary(out))) => {
 			t.Equal(out.Len(), 4)
 			t.Equal(out[0], 0xFF as U8)
@@ -747,6 +758,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 	t.Equal(u1.hostHeader, "example.com")
 
 	let u2 = match ParseWsUrl("wss://api.example.com:8443?token=xyz") {
+
 		.Ok(u) => u
 		.Err(e) => {
 			t.Fail(e)
@@ -759,6 +771,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 			}
 		}
 	}
+
 	t.Equal(u2.scheme, "wss")
 	t.Equal(u2.host, "api.example.com")
 	t.Equal(u2.port, 8443)
@@ -766,6 +779,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 	t.Equal(u2.hostHeader, "api.example.com:8443")
 
 	let u3 = match ParseWsUrl("ws://[::1]:9001/chat") {
+
 		.Ok(u) => u
 		.Err(e) => {
 			t.Fail(e)
@@ -778,6 +792,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 			}
 		}
 	}
+
 	t.Equal(u3.host, "::1")
 	t.Equal(u3.port, 9001)
 	t.Equal(u3.hostHeader, "[::1]:9001")

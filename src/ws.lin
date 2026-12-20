@@ -494,7 +494,7 @@ pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map
 	.Ok(headers)
 }
 
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
 	var found = ""
 	let keys = req.headers.Keys()
@@ -516,7 +516,7 @@ fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
 
 /// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
 /// (optionally including `Sec-WebSocket-Protocol` when `subprotocol != ""`).
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> String ! String {
 	if req.method != "GET" {
 		return .Err("ws: WebSocket upgrade requires HTTP GET method")
@@ -551,7 +551,7 @@ pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> St
 }
 
 /// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub fun UpgradeRequest(req: http.Request) -> String ! String {
 	UpgradeRequestWithProtocol(req, "")
 }
@@ -746,6 +746,7 @@ pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) ->
 	}
 
 	let opcode = match Opcode.FromByte((b0 & 0x0F) as U8) {
+
 		.Some(op) => op
 		.None => return .Err("ws: unknown or reserved opcode")
 	}
@@ -1079,7 +1080,7 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 
 // --- `std.net.TcpStream` Client & Server `Conn` ---
 
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
 	var offset = 0
 	for offset < data.Len() {
@@ -1090,7 +1091,7 @@ fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
 	.Ok(.())
 }
 
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
 	var wire = ""
 	for wire.Len() <= maxHeaderBytes {
@@ -1112,7 +1113,7 @@ fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struc
 	.Err("ws: HTTP handshake headers exceed size limit")
 }
 
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 fun DropPrefixBytes(buf: List[U8], count: I64) -> List[U8] {
 	if count <= 0 { return buf }
 	if count >= buf.Len() {
@@ -1123,7 +1124,7 @@ fun DropPrefixBytes(buf: List[U8], count: I64) -> List[U8] {
 }
 
 /// A live RFC 6455 WebSocket client or server connection backed by `std.net.TcpStream`.
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub struct Conn {
 	stream: net.TcpStream
 	pub isClient: Bool
@@ -1137,7 +1138,7 @@ pub struct Conn {
 	closeSent: Bool
 }
 
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 def Conn {
 	fun NextMaskKey(var self) -> Array[U8, 4] {
 		let r = self.rng.NextU64()
@@ -1336,7 +1337,7 @@ def Conn {
 }
 
 /// Connects to a `ws://` URL over `std.net.TcpStream` with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String, String]) -> Conn ! String {
 	let u = try ParseWsUrl(wsUrl)
 	if u.scheme != "ws" {
@@ -1380,14 +1381,14 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 }
 
 /// Connects to a `ws://host[:port][/path]` endpoint over `std.net.TcpStream` and performs the RFC 6455 opening handshake.
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub fun Connect(wsUrl: String) -> Conn ! String {
 	let empty: Map[String, String] = [:]
 	ConnectWithHeaders(wsUrl, "", empty)
 }
 
 /// Upgrades an accepted server `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
-@When(BuildTarget.HAS_OS_IO)
+@When(BuildTarget.HAS_NET)
 pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 	var stream = conn
 	let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
