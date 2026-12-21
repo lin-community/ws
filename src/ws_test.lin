@@ -1889,3 +1889,247 @@ fun BenchWsEncodeFrameWire1KBMasked(b: ^testing.Bench) {
 		}
 	})
 }
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let serverTask = spawn {
+		let stream = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				return "accept err: " + e
+			}
+		}
+		let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
+			.Ok(p) => p
+			.Err(e) => {
+				return "head err: " + e
+			}
+		}
+		let req = match http.ParseRequest(headPair.0) {
+			.Ok(r) => r
+			.Err(e) => {
+				return "parse err: " + e
+			}
+		}
+		var conn = match AcceptUpgrade(stream, req, headPair.1) {
+			.Ok(c) => c
+			.Err(e) => {
+				return "upgrade err: " + e
+			}
+		}
+		conn.SetReadTimeoutMs(5000)
+		match conn.ReadEvent() {
+			.Ok(.Text(msg)) => {
+				match conn.SendText("echo:" + msg) {
+					.Ok(_) => {}
+					.Err(e) => {
+						return "send err: " + e
+					}
+				}
+				conn.Shutdown()
+				"ok"
+			}
+			.Ok(_) => {
+				conn.Shutdown()
+				"unexpected event"
+			}
+			.Err(e) => {
+				conn.Shutdown()
+				"read err: " + e
+			}
+		}
+	}
+	var client = match Connect("ws://127.0.0.1:" + I64ToString(port) + "/test") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Connect failed: " + e)
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	client.SetReadTimeoutMs(5000)
+	match client.SendText("hello-upgrade") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendText failed: " + e)
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "echo:hello-upgrade")
+		.Ok(_) => t.Fail("expected Text echo event")
+		.Err(e) => t.Fail("client read failed: " + e)
+	}
+	t.Equal(serverTask.Join(), "ok")
+	client.Shutdown()
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			t.Fail("loopback connect failed: " + e)
+			return
+		}
+	}
+	let serverStream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			clientStream.Close()
+			listener.Close()
+			t.Fail("loopback accept failed: " + e)
+			return
+		}
+	}
+	listener.Close()
+	let key = "dGhlIHNhbXBsZSBub25jZQ=="
+	let reqWire = BuildClientHandshake("127.0.0.1:" + I64ToString(port), "/test", key, "", [:])
+	var maskKey = Array[U8, 4].Zero()
+	maskKey[0] = 0x07 as U8
+	maskKey[1] = 0x0B as U8
+	maskKey[2] = 0x0D as U8
+	maskKey[3] = 0x11 as U8
+	let earlyFrame = Frame.NewMasked(true, .Text, maskKey, StringToBytes("early"))
+	let frameWire = match EncodeFrame(earlyFrame) {
+		.Ok(w) => BytesToString(w)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	match SendAllString(clientStream, reqWire + frameWire) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client write failed: " + e)
+	}
+	let headPair = match ReadHttpHeadAndLeftover(serverStream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("server head read failed: " + e)
+			return
+		}
+	}
+	t.Assert(headPair.1.Len() > 0, "expected leftover frame bytes after HTTP headers")
+	let req = match http.ParseRequest(headPair.0) {
+		.Ok(r) => r
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("ParseRequest failed: " + e)
+			return
+		}
+	}
+	var serverConn = match AcceptUpgrade(serverStream, req, headPair.1) {
+		.Ok(c) => c
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("AcceptUpgrade failed: " + e)
+			return
+		}
+	}
+	match serverConn.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "early")
+		.Ok(_) => t.Fail("expected Text event from leftover frame")
+		.Err(e) => t.Fail("leftover ReadEvent failed: " + e)
+	}
+	let respHead = match ReadHttpHeadAndLeftover(clientStream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			serverConn.Shutdown()
+			clientStream.Close()
+			t.Fail("client response read failed: " + e)
+			return
+		}
+	}
+	match ValidateServerHandshake(respHead.0, key) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("invalid handshake response: " + e)
+	}
+	serverConn.Shutdown()
+	clientStream.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			t.Fail("loopback connect failed: " + e)
+			return
+		}
+	}
+	let serverStream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			clientStream.Close()
+			listener.Close()
+			t.Fail("loopback accept failed: " + e)
+			return
+		}
+	}
+	listener.Close()
+	let badReq = "GET /test HTTP/1.1\r\nHost: 127.0.0.1:" + I64ToString(port) + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n"
+	match SendAllString(clientStream, badReq) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client write failed: " + e)
+	}
+	let headPair = match ReadHttpHeadAndLeftover(serverStream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("server head read failed: " + e)
+			return
+		}
+	}
+	let req = match http.ParseRequest(headPair.0) {
+		.Ok(r) => r
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("ParseRequest failed: " + e)
+			return
+		}
+	}
+	match AcceptUpgrade(serverStream, req, headPair.1) {
+		.Ok(_) => t.Fail("AcceptUpgrade must reject Sec-WebSocket-Version: 12")
+		.Err(e) => t.Equal(e, "ws: unsupported Sec-WebSocket-Version (expected 13)")
+	}
+	let respHead = match ReadHttpHeadAndLeftover(clientStream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("client response read failed: " + e)
+			return
+		}
+	}
+	t.Assert(respHead.0.Contains("HTTP/1.1 400 Bad Request"), "client must receive HTTP 400 response")
+	t.Assert(respHead.0.Contains("Sec-WebSocket-Version: 13"), "400 response must advertise Sec-WebSocket-Version: 13")
+	clientStream.Close()
+}

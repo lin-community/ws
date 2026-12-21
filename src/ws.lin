@@ -1817,6 +1817,40 @@ pub fun Connect(wsUrl: String) -> Conn ! String {
 	ConnectWithHeaders(wsUrl, "", empty)
 }
 
+/// Completes the RFC 6455 server handshake on an accepted `stream` whose HTTP request head was
+/// already read and parsed by the caller. `leftover` holds bytes read after `\r\n\r\n` (may be empty).
+/// On validation failure writes `400 Bad Request` (with `Sec-WebSocket-Version: 13`), closes `stream`, returns Err.
+@When(BuildTarget.HAS_NET)
+pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]) -> Conn ! String {
+	var stream = conn
+	let respWire = match UpgradeRequest(req) {
+		.Ok(w) => w
+		.Err(e) => {
+			_ = SendAllString(stream, "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			stream.Close()
+			return .Err(e)
+		}
+	}
+	if let .Err(e) = SendAllString(stream, respWire) {
+		stream.Close()
+		return .Err(e)
+	}
+	.Ok(Conn{
+		stream: stream
+		isClient: false
+		readBuf: leftover
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: req.headers
+		path: req.path
+		closed: false
+		closeSent: false
+		writeSem: NewConnWriteLock()
+	})
+}
+
 /// Upgrades an accepted server `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
 @When(BuildTarget.HAS_NET)
 pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
@@ -1841,30 +1875,5 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 			return .Err(e)
 		}
 	}
-	let respWire = match UpgradeRequest(req) {
-		.Ok(w) => w
-		.Err(e) => {
-			_ = SendAllString(stream, "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-			stream.Close()
-			return .Err(e)
-		}
-	}
-	if let .Err(e) = SendAllString(stream, respWire) {
-		stream.Close()
-		return .Err(e)
-	}
-	.Ok(Conn{
-		stream: stream
-		isClient: false
-		readBuf: headPair.1
-		readPos: 0
-		assembler: Assembler.New()
-		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
-		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
-		headers: req.headers
-		path: req.path
-		closed: false
-		closeSent: false
-		writeSem: NewConnWriteLock()
-	})
+	AcceptUpgrade(stream, req, headPair.1)
 }
