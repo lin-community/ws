@@ -5,16 +5,16 @@ Pure-Lin RFC 6455 WebSocket wire frame codec, opening handshake verifier, messag
 ## Features
 
 - **Zero dependencies**: 100% pure Lin including general FIPS 180-4 SHA-1 (`Sha1Bytes`, `Sha1Hex`) and RFC 6455 §4.2.2 `Sec-WebSocket-Accept` derivation (`ComputeAcceptKey`).
-- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgrader (`UpgradeRequest`, `UpgradeRequestWithProtocol`).
+- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`).
 - **Streaming Wire Frame Codec**: `EncodeFrame` and incremental partial-buffer `DecodeFrame` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths, symmetric 32-bit XOR client masking, and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
 - **Fragmentation State Machine (`Assembler`)**: Reassembles multi-frame `Text` and `Binary` messages across `Continuation` frames while allowing interleaved `Ping` / `Pong` / `Close` control frames per RFC 6455 §5.4 and validating RFC 3629 UTF-8 across fragment boundaries.
-- **`std.net.TcpStream` Client & Server (`Conn`)**: `Connect`, `ConnectWithHeaders`, and `AcceptStream` with `SendText`, `SendBinary`, `SendPing`, `SendPong`, `Close`, and `ReadEvent` (with automatic `Pong` replies to incoming `Ping` frames). Client masking keys are drawn from the OS CSPRNG (`GenerateMaskKeySecure`) through a mutex-guarded 4 KiB refillable buffer (one syscall per 1024 frames, distinct 4-byte slices, no predictable-PRNG fallback); transport write failures mark the connection closed, and a failed automatic `Pong` reply shuts the connection down.
+- **`std.net.TcpStream` Client & Server (`Conn`)**: `Connect`, `ConnectWithHeaders`, `AcceptStream`, and `AcceptUpgrade` with `SendText`, `SendBinary`, `SendPing`, `SendPong`, `SendFrame`, `Close`, `SetReadTimeoutMs`, `SetWriteTimeoutMs`, and `ReadEvent` (with automatic `Pong` replies to incoming `Ping` frames). Client masking keys are drawn directly from the OS CSPRNG (`GenerateMaskKeySecure`, no predictable-PRNG fallback); concurrent writes on copies of one connection are serialized by an instance-level lock; transport write failures mark the connection closed, and a failed automatic `Pong` reply shuts the connection down.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.1.0"
+"lin-community/ws" = "0.2.0"
 ```
 
 ```bash
@@ -119,6 +119,14 @@ pub fun Main() -> I64 {
 }
 ```
 
+### Timeouts, Concurrent Writes, and `AcceptUpgrade`
+
+- `conn.SetReadTimeoutMs(ms)` / `conn.SetWriteTimeoutMs(ms)` configure TCP socket timeouts in milliseconds (`0` disables, negative values are treated as `0`). Defaults are disabled (`0`).
+- When `ReadEvent` hits a receive timeout it returns `Err(ws.ERR_READ_TIMEOUT)` (`"ws: read timed out"`) and leaves the connection open (`conn.IsClosed() == false`); bytes buffered for an incomplete frame are preserved so the next `ReadEvent` continues parsing. Other receive errors and EOF still close the connection.
+- When a `Send*` call hits a write timeout it returns the transport error (`"tcp send timed out"`) and closes the connection via `Shutdown`, like other write failures.
+- Concurrent `SendText`, `SendBinary`, `SendPing`, `SendPong`, and `SendFrame` calls on copies of the same `Conn` are serialized by an instance-level lock, so frames never interleave on the wire. Drive `ReadEvent` from a single reader coroutine.
+- `ws.AcceptUpgrade(stream, req, leftover)` completes the server handshake for an accepted `net.TcpStream` whose HTTP request head was already read and parsed into `std.http.Request`. `leftover` holds any bytes read after the header terminator (`\r\n\r\n`), and they are fed into the connection's read buffer. On validation failure it writes `400 Bad Request` with `Sec-WebSocket-Version: 13`, closes the stream, and returns `Err`.
+
 ## Notes
 
 - Top-level close-code constants (`ws.NORMAL_CLOSURE`, `ws.GOING_AWAY`, ...) are aliases of the canonical `ws.CloseCode.*` constants.
@@ -126,9 +134,9 @@ pub fun Main() -> I64 {
 
 ## Known Limitations
 
-- **Plaintext transport only**: supports `ws://` connections; `wss://` (TLS) is not implemented.
-- **No connection timeouts**: `Conn` does not provide read or write timeouts.
-- **Concurrent sends**: `SendFrame` is not internally locked; concurrent sends on one `Conn` can interleave frames on the wire.
+- **Plaintext transport only**: supports `ws://` connections; `wss://` (TLS) is not supported and is planned for `ws` 0.3.0 (terminate TLS in front, e.g. with a reverse proxy).
+- **Timeout behavior**: timeouts default to disabled (`0`). A read timeout returns `Err(ws.ERR_READ_TIMEOUT)` and keeps the connection open; write timeouts (and other transport write errors) close the connection (`IsClosed() == true`). Socket timeout precision depends on the platform network poller timer.
+- **Concurrent sends and reads**: concurrent writes on the same `Conn` are serialized by an instance-level lock; concurrent `ReadEvent` calls on one connection are not supported (use a single reader coroutine).
 - **Subprotocol validation**: the handshake does not validate the negotiated subprotocol value.
 
 ## License
