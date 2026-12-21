@@ -861,18 +861,25 @@ fun ValidateClosePayload(payload: List[U8]) -> Unit ! String {
 	.Ok(.())
 }
 
-/// Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
-pub fun EncodeFrameHeader(frame: Frame) -> List[U8] ! String {
-	let n = frame.payload.Len()
+fun ValidateFrameForSend(frame: Frame) -> Unit ! String {
 	if frame.opcode.IsControl() {
 		if !frame.fin {
 			return .Err("ws: control frames must not be fragmented (FIN must be true)")
 		}
-		if n > 125 { return .Err("ws: control frame payload length exceeds 125 bytes") }
+		if frame.payload.Len() > 125 {
+			return .Err("ws: control frame payload length exceeds 125 bytes")
+		}
 		if frame.opcode == .Close {
 			try ValidateClosePayload(frame.payload)
 		}
 	}
+	.Ok(.())
+}
+
+/// Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
+pub fun EncodeFrameHeader(frame: Frame) -> List[U8] ! String {
+	try ValidateFrameForSend(frame)
+	let n = frame.payload.Len()
 
 	let out: List[U8] = []
 	let finBit = if frame.fin { 0x80 } else { 0x00 }
@@ -927,6 +934,63 @@ pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
 		i += 1
 	}
 	.Ok(out)
+}
+
+fun AppendFrameHeaderSb(sb: StringBuilder, fin: Bool, opcode: Opcode, masked: Bool, maskKey: Array[U8, 4], payloadLen: I64) {
+	let n = payloadLen
+	let finBit = if fin { 0x80 } else { 0x00 }
+	sb.AppendByte((finBit | opcode.ToByte() as I64) as U8)
+
+	let maskBit = if masked { 0x80 } else { 0x00 }
+	if n < 126 {
+		sb.AppendByte((maskBit | n) as U8)
+	} else if n <= 65535 {
+		sb.AppendByte((maskBit | 126) as U8)
+		sb.AppendByte((n >> 8 & 0xFF) as U8)
+		sb.AppendByte((n & 0xFF) as U8)
+	} else {
+		sb.AppendByte((maskBit | 127) as U8)
+		let u = n as U64
+		sb.AppendByte((u >> 56 as U64 & 0x7F as U64) as U8)
+		sb.AppendByte((u >> 48 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u >> 40 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u >> 32 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u >> 24 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u >> 16 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u >> 8 as U64 & 0xFF as U64) as U8)
+		sb.AppendByte((u & 0xFF as U64) as U8)
+	}
+
+	if masked {
+		sb.AppendByte(maskKey[0])
+		sb.AppendByte(maskKey[1])
+		sb.AppendByte(maskKey[2])
+		sb.AppendByte(maskKey[3])
+	}
+}
+
+fun AppendPayloadBytesSb(sb: StringBuilder, payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {
+	let n = payload.Len()
+	var i = 0
+	if masked {
+		for i < n {
+			sb.AppendByte(payload[i] ^ maskKey[i & 3])
+			i += 1
+		}
+	} else {
+		for i < n {
+			sb.AppendByte(payload[i])
+			i += 1
+		}
+	}
+}
+
+fun EncodeFrameWire(frame: Frame) -> String ! String {
+	try ValidateFrameForSend(frame)
+	let sb = StringBuilder.New()
+	AppendFrameHeaderSb(sb, frame.fin, frame.opcode, frame.masked, frame.maskKey, frame.payload.Len())
+	AppendPayloadBytesSb(sb, frame.payload, frame.masked, frame.maskKey)
+	.Ok(sb.Build())
 }
 
 /// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
@@ -1419,25 +1483,15 @@ def Conn {
 	/// operations fail fast on a broken connection. Frame validation errors do not close it.
 	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
 		if self.closed { return .Err("ws: connection is closed") }
-		let header = match EncodeFrameHeader(frame) {
-			.Ok(h) => h
+		let wire = match EncodeFrameWire(frame) {
+			.Ok(w) => w
 			.Err(e) => return .Err(e)
 		}
-		match SendAllBytesTcp(self.stream, header) {
+		match SendAllString(self.stream, wire) {
 			.Ok(_) => {}
 			.Err(e) => {
 				self.Shutdown()
 				return .Err(e)
-			}
-		}
-		if frame.payload.Len() > 0 {
-			let wirePayload = if frame.masked { MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey) } else { frame.payload }
-			match SendAllBytesTcp(self.stream, wirePayload) {
-				.Ok(_) => {}
-				.Err(e) => {
-					self.Shutdown()
-					return .Err(e)
-				}
 			}
 		}
 		.Ok(.())

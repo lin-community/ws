@@ -1196,3 +1196,132 @@ fun TestPingPongSendFailureShutsDownConnection(t: ^testing.Test) {
 		t.Fail("connection must remain closed after Pong send failure")
 	}
 }
+
+@Test
+fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
+	var key = Array[U8, 4].Zero()
+	key[0] = 0x07 as U8
+	key[1] = 0x0B as U8
+	key[2] = 0x0D as U8
+	key[3] = 0x11 as U8
+
+	let sizes: List[I64] = [0, 1, 125, 126, 65535, 65536]
+	var si = 0
+	for si < sizes.Len() {
+		let sz = sizes[si]
+		let payload: List[U8] = []
+		var i = 0
+		for i < sz {
+			payload.Push((i * 29 + 3 & 0xFF) as U8)
+			i += 1
+		}
+
+		let opcodes: List[Opcode] = [.Text, .Binary]
+		if sz <= 125 {
+			opcodes.Push(.Ping)
+		}
+		var oi = 0
+		for oi < opcodes.Len() {
+			let op = opcodes[oi]
+			let unmasked = Frame.New(true, op, payload)
+			let masked = Frame.NewMasked(true, op, key, payload)
+			let cases: List[Frame] = [unmasked, masked]
+			var ci = 0
+			for ci < cases.Len() {
+				let f = cases[ci]
+				let expected = match EncodeFrame(f) {
+					.Ok(b) => b
+					.Err(e) => {
+						t.Fail(e)
+						let empty: List[U8] = []
+						empty
+					}
+				}
+				let actual = match EncodeFrameWire(f) {
+					.Ok(w) => StringToBytes(w)
+					.Err(e) => {
+						t.Fail(e)
+						let empty: List[U8] = []
+						empty
+					}
+				}
+				t.Equal(actual.Len(), expected.Len())
+				var bi = 0
+				for bi < expected.Len() {
+					t.Equal(actual[bi], expected[bi])
+					bi += 1
+				}
+				ci += 1
+			}
+			oi += 1
+		}
+		si += 1
+	}
+
+	// Close opcodes with valid payloads: empty and the 125-byte maximum (code + 123-byte reason).
+	let closeEmpty = Frame.New(true, .Close, [])
+	let close125Payload = match BuildClosePayload(1000, "a".Repeat(123)) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+	let close125 = Frame.New(true, .Close, close125Payload)
+	let closeCases: List[Frame] = [closeEmpty, Frame.NewMasked(true, .Close, key, closeEmpty.payload), close125, Frame.NewMasked(true, .Close, key, close125.payload)]
+	var cci = 0
+	for cci < closeCases.Len() {
+		let f = closeCases[cci]
+		let expected = match EncodeFrame(f) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e)
+				let empty: List[U8] = []
+				empty
+			}
+		}
+		let actual = match EncodeFrameWire(f) {
+			.Ok(w) => StringToBytes(w)
+			.Err(e) => {
+				t.Fail(e)
+				let empty: List[U8] = []
+				empty
+			}
+		}
+		t.Equal(actual.Len(), expected.Len())
+		var bi = 0
+		for bi < expected.Len() {
+			t.Equal(actual[bi], expected[bi])
+			bi += 1
+		}
+		cci += 1
+	}
+}
+
+@Test
+fun TestEncodeFrameWireRejectsInvalidControl(t: ^testing.Test) {
+	let tooWide = Frame.New(true, .Ping, [])
+	var i = 0
+	for i < 126 {
+		tooWide.payload.Push(0 as U8)
+		i += 1
+	}
+
+	let cases: List[Frame] = [tooWide, Frame.New(false, .Ping, [])]
+	var ci = 0
+	for ci < cases.Len() {
+		let f = cases[ci]
+		let expected = match EncodeFrameHeader(f) {
+			.Ok(_) => ""
+			.Err(e) => e
+		}
+		let actual = match EncodeFrameWire(f) {
+			.Ok(_) => ""
+			.Err(e) => e
+		}
+		t.Assert(expected != "", "EncodeFrameHeader must reject invalid control frame")
+		t.Equal(actual, expected)
+		ci += 1
+	}
+}
