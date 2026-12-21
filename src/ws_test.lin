@@ -4,6 +4,7 @@ import std.http
 import std.net
 import std.rand
 import std.testing
+import std.time
 
 @Test
 fun TestSha1FipsVectors(t: ^testing.Test) {
@@ -1542,4 +1543,37 @@ fun TestFeedPublicStillClones(t: ^testing.Test) {
 		}
 		_ => t.Fail("expected fragmented Binary event")
 	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestReadTimeoutReturnsWithoutClosing(t: ^testing.Test) {
+	let pair = match NewLoopbackWsPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var client = pair.0
+	var server = pair.1
+	client.SetReadTimeoutMs(100)
+	let start = time.Instant.Now()
+	let res = client.ReadEvent()
+	let elapsedMs = start.Elapsed().AsMillis()
+	t.Assert(elapsedMs <= 2000, "read timeout returned too slowly: " + I64ToString(elapsedMs) + "ms")
+	match res {
+		.Err(e) => t.Equal(e, ERR_READ_TIMEOUT)
+		.Ok(_) => t.Fail("expected read timeout error")
+	}
+	t.Assert(!client.IsClosed(), "read timeout must not close the connection")
+
+	match server.SendText("after-timeout") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "after-timeout")
+		.Ok(_) => t.Fail("expected Text event after timeout")
+		.Err(e) => t.Fail(e)
+	}
+	client.Shutdown()
+	server.Shutdown()
 }

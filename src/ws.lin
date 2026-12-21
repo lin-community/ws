@@ -10,6 +10,9 @@ import std.strings
 /// RFC 6455 §4.2.2 globally unique identifier concatenated with `Sec-WebSocket-Key`.
 pub const WS_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+/// Error returned by `Conn.ReadEvent` when the underlying socket read times out.
+pub const ERR_READ_TIMEOUT: String = "ws: read timed out"
+
 /// Default maximum frame / reassembled message payload size (16 MiB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: I64 = 16777216
 
@@ -1543,6 +1546,18 @@ def Conn {
 		self.closed
 	}
 
+	/// Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		let timeoutMs = if ms > 0 { ms } else { 0 }
+		self.stream.SetReadTimeoutMs(timeoutMs)
+	}
+
+	/// Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		let timeoutMs = if ms > 0 { ms } else { 0 }
+		self.stream.SetWriteTimeoutMs(timeoutMs)
+	}
+
 	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
 	pub fun WithRecvChunkBytes(self, chunkBytes: I64) -> Conn {
 		var copy = self
@@ -1729,6 +1744,7 @@ def Conn {
 					let chunk = match self.stream.Recv(chunkSize) {
 						.Ok(c) => c
 						.Err(e) => {
+							if e == "tcp recv timed out" { return .Err(ERR_READ_TIMEOUT) }
 							self.Shutdown()
 							return .Err(e)
 						}
