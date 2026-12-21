@@ -993,6 +993,21 @@ fun EncodeFrameWire(frame: Frame) -> String ! String {
 	.Ok(sb.Build())
 }
 
+fun EncodeTextWire(text: String, masked: Bool, maskKey: Array[U8, 4]) -> String {
+	let sb = StringBuilder.New()
+	AppendFrameHeaderSb(sb, true, .Text, masked, maskKey, text.Len())
+	if masked {
+		var i = 0
+		for i < text.Len() {
+			sb.AppendByte(text.ByteAt(i) ^ maskKey[i & 3])
+			i += 1
+		}
+	} else {
+		sb.Append(text)
+	}
+	sb.Build()
+}
+
 /// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
 /// - Returns `.Ok(.None)` when `buf[offset..]` contains an incomplete frame prefix and needs more bytes.
 /// - Returns `.Ok(.Some(.(frame, nextOffset)))` when a full valid frame is decoded (with `frame.payload` unmasked).
@@ -1244,6 +1259,79 @@ def Assembler {
 		}
 		.Ok(.Some(Event.Binary(completed)))
 	}
+
+	fun FeedOwned(var self, frame: Frame) -> ?Event ! String {
+		if frame.opcode.IsControl() {
+			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if frame.payload.Len() > 125 {
+				return .Err("ws: control frame payload exceeds 125 bytes")
+			}
+			match frame.opcode {
+				.Ping => return .Ok(.Some(Event.Ping(frame.payload)))
+				.Pong => return .Ok(.Some(Event.Pong(frame.payload)))
+				.Close => {
+					try ValidateClosePayload(frame.payload)
+					if frame.payload.Len() == 0 {
+						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
+					}
+					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
+					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
+				}
+				_ => return .Err("ws: unexpected control opcode")
+			}
+		}
+
+		if frame.opcode.IsData() {
+			if self.inProgress {
+				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+			}
+			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
+				return .Err("ws: message payload exceeds maxMessageBytes limit")
+			}
+			if frame.fin {
+				if frame.opcode == .Text {
+					if !IsValidUtf8(frame.payload) {
+						return .Err("ws: invalid UTF-8 in Text message")
+					}
+					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
+				}
+				return .Ok(.Some(Event.Binary(frame.payload)))
+			}
+			self.inProgress = true
+			self.msgOpcode = frame.opcode
+			self.buffer = CloneBytes(frame.payload)
+			return .Ok(.None)
+		}
+
+		// Opcode.Continuation
+		if !self.inProgress {
+			return .Err("ws: unexpected Continuation frame without active fragmented message")
+		}
+		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+			self.Reset()
+			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+		}
+		var i = 0
+		for i < frame.payload.Len() {
+			self.buffer.Push(frame.payload[i])
+			i += 1
+		}
+		if !frame.fin { return .Ok(.None) }
+
+		let op = self.msgOpcode
+		let completed = self.buffer
+		let empty: List[U8] = []
+		self.buffer = empty
+		self.Reset()
+		if op == .Text {
+			if !IsValidUtf8(completed) {
+				return .Err("ws: invalid UTF-8 in reassembled Text message")
+			}
+			return .Ok(.Some(Event.Text(BytesToString(completed))))
+		}
+		.Ok(.Some(Event.Binary(completed)))
+	}
 }
 
 // --- WebSocket URL Parser (`ws://` and `wss://`) ---
@@ -1477,6 +1565,18 @@ def Conn {
 		}
 	}
 
+	fun SendWire(var self, wire: String) -> Unit ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		match SendAllString(self.stream, wire) {
+			.Ok(_) => {}
+			.Err(e) => {
+				self.Shutdown()
+				return .Err(e)
+			}
+		}
+		.Ok(.())
+	}
+
 	/// Encodes and writes a raw `Frame` over the underlying `TcpStream`.
 	///
 	/// Any transport write failure marks the connection closed (via `Shutdown`) so subsequent
@@ -1487,14 +1587,7 @@ def Conn {
 			.Ok(w) => w
 			.Err(e) => return .Err(e)
 		}
-		match SendAllString(self.stream, wire) {
-			.Ok(_) => {}
-			.Err(e) => {
-				self.Shutdown()
-				return .Err(e)
-			}
-		}
-		.Ok(.())
+		self.SendWire(wire)
 	}
 
 	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
@@ -1510,28 +1603,36 @@ def Conn {
 		if !text.IsValidUtf8() {
 			return .Err("ws: SendText payload must be valid UTF-8")
 		}
-		let frame = try self.BuildOutgoingFrame(.Text, StringToBytes(text))
-		self.SendFrame(frame)
+		let masked = self.isClient
+		var maskKey = Array[U8, 4].Zero()
+		if masked {
+			maskKey = match GenerateMaskKeySecure() {
+				.Ok(k) => k
+				.Err(e) => return .Err(e)
+			}
+		}
+		let wire = EncodeTextWire(text, masked, maskKey)
+		self.SendWire(wire)
 	}
 
 	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
 
 	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! String {
-		let frame = try self.BuildOutgoingFrame(.Binary, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Binary, payload)
 		self.SendFrame(frame)
 	}
 
 	/// Sends a `Ping` control frame (`<= 125` bytes).
 
 	pub fun SendPing(var self, payload: List[U8]) -> Unit ! String {
-		let frame = try self.BuildOutgoingFrame(.Ping, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Ping, payload)
 		self.SendFrame(frame)
 	}
 
 	/// Sends a `Pong` control frame (`<= 125` bytes).
 
 	pub fun SendPong(var self, payload: List[U8]) -> Unit ! String {
-		let frame = try self.BuildOutgoingFrame(.Pong, CloneBytes(payload))
+		let frame = try self.BuildOutgoingFrame(.Pong, payload)
 		self.SendFrame(frame)
 	}
 
@@ -1586,7 +1687,7 @@ def Conn {
 					let frame = pair.0
 					self.readPos = pair.1
 					self.CompactReadBuf()
-					let maybeEv = match self.assembler.Feed(frame) {
+					let maybeEv = match self.assembler.FeedOwned(frame) {
 						.Ok(v) => v
 						.Err(e) => {
 							self.FailProtocol(e)

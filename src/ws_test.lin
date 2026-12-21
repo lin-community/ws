@@ -1325,3 +1325,221 @@ fun TestEncodeFrameWireRejectsInvalidControl(t: ^testing.Test) {
 		ci += 1
 	}
 }
+
+@When(BuildTarget.HAS_NET)
+fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e)
+			return .None
+		}
+	}
+	let port = listener.Port()
+	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			t.Fail("loopback connect failed: " + e)
+			return .None
+		}
+	}
+	let key = "dGhlIHNhbXBsZSBub25jZQ=="
+	let req = BuildClientHandshake("127.0.0.1:" + I64ToString(port), "/test", key, "", [:])
+	if let .Err(e) = SendAllString(clientStream, req) {
+		clientStream.Close()
+		listener.Close()
+		t.Fail("failed to send client handshake: " + e)
+		return .None
+	}
+	let serverStream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			clientStream.Close()
+			listener.Close()
+			t.Fail("loopback accept failed: " + e)
+			return .None
+		}
+	}
+	listener.Close()
+	var serverConn = match AcceptStream(serverStream) {
+		.Ok(c) => c
+		.Err(e) => {
+			clientStream.Close()
+			t.Fail("server AcceptStream failed: " + e)
+			return .None
+		}
+	}
+	let headPair = match ReadHttpHeadAndLeftover(clientStream, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			serverConn.Shutdown()
+			clientStream.Close()
+			t.Fail("failed to read handshake response: " + e)
+			return .None
+		}
+	}
+	let respHeaders = match ValidateServerHandshake(headPair.0, key) {
+		.Ok(h) => h
+		.Err(e) => {
+			serverConn.Shutdown()
+			clientStream.Close()
+			t.Fail("invalid handshake response: " + e)
+			let empty: Map[String, String] = [:]
+			empty
+		}
+	}
+	let clientConn = Conn{
+		stream: clientStream
+		isClient: true
+		readBuf: headPair.1
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: respHeaders
+		path: "/test"
+		closed: false
+		closeSent: false
+	}
+	.Some(.(clientConn, serverConn))
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSendBinaryDoesNotMutateCaller(t: ^testing.Test) {
+	let pair = match NewLoopbackWsPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var client = pair.0
+	var server = pair.1
+	let payload: List[U8] = [1, 2, 3, 4, 250, 0, 127, 128]
+	let snapshot = SliceBytesForTest(payload, 0, payload.Len())
+
+	match client.SendBinary(payload) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	t.Equal(payload.Len(), snapshot.Len())
+	var i = 0
+	for i < payload.Len() {
+		t.Equal(payload[i], snapshot[i])
+		i += 1
+	}
+
+	match server.ReadEvent() {
+		.Ok(.Binary(data)) => {
+			t.Equal(data.Len(), snapshot.Len())
+			var j = 0
+			for j < data.Len() {
+				t.Equal(data[j], snapshot[j])
+				j += 1
+			}
+		}
+		.Ok(_) => t.Fail("expected Binary event")
+		.Err(e) => t.Fail(e)
+	}
+	client.Shutdown()
+	server.Shutdown()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestReadEventFragmentedBinaryOwned(t: ^testing.Test) {
+	let part1a: List[U8] = [1, 2, 3]
+	let part1b: List[U8] = [4, 5]
+	let part2a: List[U8] = [9, 8]
+	let part2b: List[U8] = [7, 6]
+	var key = Array[U8, 4].Zero()
+	key[0] = 0x07 as U8
+	key[1] = 0x0B as U8
+	key[2] = 0x0D as U8
+	key[3] = 0x11 as U8
+	let frames: List[Frame] = [Frame.NewMasked(false, .Binary, key, part1a), Frame.NewMasked(true, .Continuation, key, part1b), Frame.NewMasked(false, .Binary, key, part2a), Frame.NewMasked(true, .Continuation, key, part2b)]
+	let wire: List[U8] = []
+	var fi = 0
+	for fi < frames.Len() {
+		let encoded = match EncodeFrame(frames[fi]) {
+			.Ok(w) => w
+			.Err(e) => {
+				t.Fail(e)
+				List[U8].New()
+			}
+		}
+		var bi = 0
+		for bi < encoded.Len() {
+			wire.Push(encoded[bi])
+			bi += 1
+		}
+		fi += 1
+	}
+
+	var conn = match NewTestConnWithClosedStream(t, false, wire) {
+		.Some(c) => c
+		.None => return
+	}
+	let first: List[U8] = match conn.ReadEvent() {
+		.Ok(.Binary(data)) => data
+		.Ok(_) => {
+			t.Fail("expected first reassembled Binary event")
+			List[U8].New()
+		}
+		.Err(e) => {
+			t.Fail(e)
+			List[U8].New()
+		}
+	}
+	t.Equal(first.Len(), 5)
+	let second: List[U8] = match conn.ReadEvent() {
+		.Ok(.Binary(data)) => data
+		.Ok(_) => {
+			t.Fail("expected second reassembled Binary event")
+			List[U8].New()
+		}
+		.Err(e) => {
+			t.Fail(e)
+			List[U8].New()
+		}
+	}
+	t.Equal(second.Len(), 4)
+	t.Equal(second[0], 9 as U8)
+	t.Equal(second[3], 6 as U8)
+	// Receiving the second message must not disturb the List returned for the first.
+	t.Equal(first.Len(), 5)
+	t.Equal(first[0], 1 as U8)
+	t.Equal(first[4], 5 as U8)
+}
+
+@Test
+fun TestFeedPublicStillClones(t: ^testing.Test) {
+	// Single-frame Binary: returned payload is a fresh List.
+	var assembler = Assembler.New()
+	let input: List[U8] = [1, 2, 3]
+	match assembler.Feed(Frame.New(true, .Binary, input)) {
+		.Ok(.Some(.Binary(out))) => {
+			t.Equal(out.Len(), 3)
+			input[0] = 99 as U8
+			t.Equal(out[0], 1 as U8)
+			out[1] = 77 as U8
+			t.Equal(input[1], 2 as U8)
+		}
+		_ => t.Fail("expected single-frame Binary event")
+	}
+
+	// Fragmented Binary: completed payload is cloned away from fragment buffers.
+	var assembler2 = Assembler.New()
+	let p1: List[U8] = [5, 5]
+	let p2: List[U8] = [6, 6]
+	_ = assembler2.Feed(Frame.New(false, .Binary, p1))
+	match assembler2.Feed(Frame.New(true, .Continuation, p2)) {
+		.Ok(.Some(.Binary(out))) => {
+			t.Equal(out.Len(), 4)
+			p2[0] = 42 as U8
+			t.Equal(out[2], 6 as U8)
+			out[0] = 88 as U8
+			t.Equal(p1[0], 5 as U8)
+		}
+		_ => t.Fail("expected fragmented Binary event")
+	}
+}
