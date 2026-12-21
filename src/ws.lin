@@ -311,34 +311,6 @@ fun TakeMaskKeyFromPool(var state: MaskKeyPoolState) -> Array[U8, 4] ! String {
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
 @When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
-	let outKey = box Array[U8, 4].Zero()
-	let outErr = box ""
-	let locked = box false
-	unsafe {
-		if maskKeyPoolLock.CompareExchange(false, true) {
-			let cur = maskKeyPoolState
-			var state = match cur {
-				.Some(v) => v
-				.None => MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
-			}
-			match TakeMaskKeyFromPool(var state) {
-				.Ok(key) => {
-					*outKey = key
-				}
-				.Err(e) => {
-					*outErr = e
-				}
-			}
-			maskKeyPoolState = .Some(state)
-			maskKeyPoolLock.Store(false)
-			*locked = true
-		}
-	}
-	if *locked {
-		if *outErr != "" { return .Err(*outErr) }
-		return .Ok(*outKey)
-	}
-	// Lock contended: draw directly from the OS CSPRNG instead of spinning on a cooperative lock.
 	let raw = match rand.RandomBytes(4) {
 		.Ok(v) => v
 		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
@@ -1438,6 +1410,38 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 
 // --- `std.net.TcpStream` Client & Server `Conn` ---
 
+@When(BuildTarget.HAS_THREADS)
+type ConnWriteLock = Channel[Bool]
+
+@When(!BuildTarget.HAS_THREADS)
+type ConnWriteLock = Bool
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun NewConnWriteLock() -> ConnWriteLock {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	sem
+}
+
+@When(BuildTarget.HAS_NET && !BuildTarget.HAS_THREADS)
+fun NewConnWriteLock() -> ConnWriteLock {
+	false
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun SendAllLocked(sem: ConnWriteLock, stream: net.TcpStream, wire: String) -> Unit ! String {
+	_ = <-sem
+	let res = SendAllString(stream, wire)
+	_ = sem.TrySend(true)
+	res
+}
+
+@When(BuildTarget.HAS_NET && !BuildTarget.HAS_THREADS)
+fun SendAllLocked(sem: ConnWriteLock, stream: net.TcpStream, wire: String) -> Unit ! String {
+	_ = sem
+	SendAllString(stream, wire)
+}
+
 @When(BuildTarget.HAS_NET)
 fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
 	if data.Len() == 0 { return .Ok(.()) }
@@ -1517,6 +1521,7 @@ pub struct Conn {
 	path: String
 	closed: Bool
 	closeSent: Bool
+	writeSem: ConnWriteLock
 }
 
 @When(BuildTarget.HAS_NET)
@@ -1582,12 +1587,11 @@ def Conn {
 
 	fun SendWire(var self, wire: String) -> Unit ! String {
 		if self.closed { return .Err("ws: connection is closed") }
-		match SendAllString(self.stream, wire) {
-			.Ok(_) => {}
-			.Err(e) => {
-				self.Shutdown()
-				return .Err(e)
-			}
+		let stream = self.stream
+		let res = SendAllLocked(self.writeSem, stream, wire)
+		if let .Err(e) = res {
+			self.Shutdown()
+			return .Err(e)
 		}
 		.Ok(.())
 	}
@@ -1802,6 +1806,7 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 		path: u.path
 		closed: false
 		closeSent: false
+		writeSem: NewConnWriteLock()
 	})
 }
 
@@ -1860,5 +1865,6 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 		path: req.path
 		closed: false
 		closeSent: false
+		writeSem: NewConnWriteLock()
 	})
 }

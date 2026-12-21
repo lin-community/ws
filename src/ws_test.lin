@@ -1137,6 +1137,7 @@ fun NewTestConnWithClosedStream(t: ^testing.Test, isClient: Bool, readBuf: List[
 		path: "/test"
 		closed: false
 		closeSent: false
+		writeSem: NewConnWriteLock()
 	})
 }
 
@@ -1402,6 +1403,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		path: "/test"
 		closed: false
 		closeSent: false
+		writeSem: NewConnWriteLock()
 	}
 	.Some(.(clientConn, serverConn))
 }
@@ -1576,4 +1578,102 @@ fun TestReadTimeoutReturnsWithoutClosing(t: ^testing.Test) {
 	}
 	client.Shutdown()
 	server.Shutdown()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentSendNoInterleave(t: ^testing.Test) {
+	let pair = match NewLoopbackWsPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let clientBase = pair.0
+	let serverBase = pair.1
+	let numTasks: I64 = 8
+	let msgsPerTask: I64 = 200
+	let totalMsgs = numTasks * msgsPerTask
+
+	let serverTask = spawn {
+		var srvConn = serverBase
+		srvConn.SetReadTimeoutMs(10000)
+		var expected = Array[I64, 8].Zero()
+		var ok = true
+		var received: I64 = 0
+		for received < totalMsgs {
+			match srvConn.ReadEvent() {
+				.Ok(.Binary(data)) => {
+					if data.Len() != 1003 {
+						ok = false
+						break
+					}
+					let id = data[0] as I64
+					if id < 0 || id >= numTasks {
+						ok = false
+						break
+					}
+					let seq = data[1] as I64 << 8 | data[2] as I64
+					if seq != expected[id] {
+						ok = false
+						break
+					}
+					expected[id] = seq + 1
+					let fill = id as U8
+					var k: I64 = 3
+					for k < 1003 {
+						if data[k] != fill {
+							ok = false
+							break
+						}
+						k += 1
+					}
+					if !ok { break }
+				}
+				_ => {
+					ok = false
+					break
+				}
+			}
+			received += 1
+		}
+		ok && received == totalMsgs
+	}
+
+	let tasks: List[Task[Bool]] = []
+	var ci: I64 = 0
+	for ci < numTasks {
+		let idx = ci
+		tasks.Push(spawn {
+			var conn = clientBase
+			let msg: List[U8] = []
+			msg.Push(idx as U8)
+			msg.Push(0 as U8)
+			msg.Push(0 as U8)
+			var f: I64 = 0
+			for f < 1000 {
+				msg.Push(idx as U8)
+				f += 1
+			}
+			var seq: I64 = 0
+			for seq < msgsPerTask {
+				msg[1] = (seq >> 8 & 0xFF) as U8
+				msg[2] = (seq & 0xFF) as U8
+				match conn.SendBinary(msg) {
+					.Ok(_) => {}
+					.Err(_) => return false
+				}
+				seq += 1
+			}
+			true
+		})
+		ci += 1
+	}
+
+	var allSent = true
+	for task in tasks {
+		if !task.Join() {
+			allSent = false
+		}
+	}
+	t.Assert(allSent, "all concurrent sender tasks must complete without error")
+	t.Assert(serverTask.Join(), "server must receive 1600 intact non-interleaved frames in per-sender order")
 }
