@@ -119,56 +119,66 @@ const HANDSHAKE_CHUNK_BYTES: I64 = 4096
 
 /// Converts a `String` into a fresh `List[U8]` byte buffer.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	AppendStringBytes(out, s)
+	let n = s.Len()
+	if n == 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
 	out
 }
 
 /// Appends raw bytes of `s` to `dst`.
 pub fun AppendStringBytes(dst: List[U8], s: String) {
-	var i = 0
-	for i < s.Len() {
-		dst.Push(s.ByteAt(i))
-		i += 1
-	}
+	let n = s.Len()
+	if n == 0 { return }
+	dst.Reserve(n)
+	dst.AppendSlice(s.Bytes())
 }
 
 /// Converts `bytes[start..end]` into a `String`.
 pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > bytes.Len() { bytes.Len() } else { end }
-	for i < limit {
-		sb.AppendByte(bytes[i])
-		i += 1
+	let n = bytes.Len()
+	var s = if start < 0 { 0 } else { start }
+	if s > n {
+		s = n
 	}
-	sb.Build()
+	let limit = if end > n { n } else { end }
+	if limit <= s { return "" }
+	String.FromBytes(bytes[s..limit])
 }
 
 /// Converts a `List[U8]` byte buffer into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	BytesToStringRange(bytes, 0, bytes.Len())
+	let n = bytes.Len()
+	if n == 0 { return "" }
+	String.FromBytes(bytes[0..n])
 }
 
 fun CloneBytes(src: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i = 0
-	for i < src.Len() {
-		out.Push(src[i])
-		i += 1
-	}
+	let n = src.Len()
+	if n == 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(src[0..n])
 	out
 }
 
 fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		out.Push(src[i])
-		i += 1
+	let n = src.Len()
+	var s = if start < 0 { 0 } else { start }
+	if s > n {
+		s = n
 	}
+	let limit = if end > n { n } else { end }
+	if limit <= s { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(limit - s)
+	out.AppendSlice(src[s..limit])
 	out
+}
+
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	let n = src.Len()
+	if n == 0 { return }
+	dst.Reserve(n)
+	dst.AppendSlice(src[0..n])
 }
 
 /// Strictly validates `bytes` against RFC 3629 UTF-8 (rejecting overlong sequences, surrogates, and `> U+10FFFF`).
@@ -223,19 +233,33 @@ pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
 /// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
 pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
 	let n = src.Len()
+	if count <= 0 || start >= n { return }
+	let avail = n - start
+	let actual = if count < avail { count } else { avail }
+	if actual <= 0 { return }
+	dst.Reserve(actual)
 	var i = 0
-	for i < count {
-		let idx = start + i
-		if idx >= n { break }
-		dst.Push(src[idx] ^ maskKey[i & 3])
+	for i < actual {
+		dst.Push(src[start + i] ^ maskKey[i & 3])
 		i += 1
 	}
 }
 
 /// Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
 pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) -> List[U8] {
-	let out: List[U8] = []
-	MaskInto(out, src, start, count, maskKey)
+	let n = src.Len()
+	var s = if start < 0 { 0 } else { start }
+	if s > n {
+		s = n
+	}
+	let avail = n - s
+	var actual = if count < 0 { 0 } else { count }
+	if actual > avail {
+		actual = avail
+	}
+	if actual <= 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(actual)
+	MaskInto(out, src, s, actual, maskKey)
 	out
 }
 
@@ -851,42 +875,67 @@ fun ValidateFrameForSend(frame: Frame) -> Unit ! String {
 	.Ok(.())
 }
 
+fun FrameHeaderLen(payloadLen: I64, masked: Bool) -> I64 {
+	let lenBytes = if payloadLen < 126 {
+		0
+	} else if payloadLen <= 65535 {
+		2
+	} else {
+		8
+	}
+	let maskBytes = if masked { 4 } else { 0 }
+	2 + lenBytes + maskBytes
+}
+
+fun AppendFrameHeaderBytes(dst: List[U8], fin: Bool, opcode: Opcode, masked: Bool, maskKey: Array[U8, 4], payloadLen: I64) {
+	let n = payloadLen
+	let finBit = if fin { 0x80 } else { 0x00 }
+	dst.Push((finBit | opcode.ToByte() as I64) as U8)
+
+	let maskBit = if masked { 0x80 } else { 0x00 }
+	if n < 126 {
+		dst.Push((maskBit | n) as U8)
+	} else if n <= 65535 {
+		dst.Push((maskBit | 126) as U8)
+		dst.Push((n >> 8 & 0xFF) as U8)
+		dst.Push((n & 0xFF) as U8)
+	} else {
+		dst.Push((maskBit | 127) as U8)
+		let u = n as U64
+		dst.Push((u >> 56 as U64 & 0x7F as U64) as U8)
+		dst.Push((u >> 48 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 40 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 32 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 24 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 16 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 8 as U64 & 0xFF as U64) as U8)
+		dst.Push((u & 0xFF as U64) as U8)
+	}
+
+	if masked {
+		dst.Push(maskKey[0])
+		dst.Push(maskKey[1])
+		dst.Push(maskKey[2])
+		dst.Push(maskKey[3])
+	}
+}
+
+fun AppendFramePayloadBytes(dst: List[U8], payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {
+	let n = payload.Len()
+	if n == 0 { return }
+	if masked {
+		MaskInto(dst, payload, 0, n, maskKey)
+		return
+	}
+	AppendBytes(dst, payload)
+}
+
 /// Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
 pub fun EncodeFrameHeader(frame: Frame) -> List[U8] ! String {
 	try ValidateFrameForSend(frame)
 	let n = frame.payload.Len()
-
-	let out: List[U8] = []
-	let finBit = if frame.fin { 0x80 } else { 0x00 }
-	let b0 = (finBit | frame.opcode.ToByte() as I64) as U8
-	out.Push(b0)
-
-	let maskBit = if frame.masked { 0x80 } else { 0x00 }
-	if n < 126 {
-		out.Push((maskBit | n) as U8)
-	} else if n <= 65535 {
-		out.Push((maskBit | 126) as U8)
-		out.Push((n >> 8 & 0xFF) as U8)
-		out.Push((n & 0xFF) as U8)
-	} else {
-		out.Push((maskBit | 127) as U8)
-		let u = n as U64
-		out.Push((u >> 56 as U64 & 0x7F as U64) as U8)
-		out.Push((u >> 48 as U64 & 0xFF as U64) as U8)
-		out.Push((u >> 40 as U64 & 0xFF as U64) as U8)
-		out.Push((u >> 32 as U64 & 0xFF as U64) as U8)
-		out.Push((u >> 24 as U64 & 0xFF as U64) as U8)
-		out.Push((u >> 16 as U64 & 0xFF as U64) as U8)
-		out.Push((u >> 8 as U64 & 0xFF as U64) as U8)
-		out.Push((u & 0xFF as U64) as U8)
-	}
-
-	if frame.masked {
-		out.Push(frame.maskKey[0])
-		out.Push(frame.maskKey[1])
-		out.Push(frame.maskKey[2])
-		out.Push(frame.maskKey[3])
-	}
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked))
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
 	.Ok(out)
 }
 
@@ -900,87 +949,40 @@ pub fun EncodeFramePayload(frame: Frame) -> List[U8] {
 
 /// Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
 pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
-	let header = try EncodeFrameHeader(frame)
-	let payload = EncodeFramePayload(frame)
-	let out: List[U8] = header
-	var i = 0
-	for i < payload.Len() {
-		out.Push(payload[i])
-		i += 1
-	}
+	try ValidateFrameForSend(frame)
+	let n = frame.payload.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked) + n)
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
+	AppendFramePayloadBytes(out, frame.payload, frame.masked, frame.maskKey)
 	.Ok(out)
-}
-
-fun AppendFrameHeaderSb(sb: StringBuilder, fin: Bool, opcode: Opcode, masked: Bool, maskKey: Array[U8, 4], payloadLen: I64) {
-	let n = payloadLen
-	let finBit = if fin { 0x80 } else { 0x00 }
-	sb.AppendByte((finBit | opcode.ToByte() as I64) as U8)
-
-	let maskBit = if masked { 0x80 } else { 0x00 }
-	if n < 126 {
-		sb.AppendByte((maskBit | n) as U8)
-	} else if n <= 65535 {
-		sb.AppendByte((maskBit | 126) as U8)
-		sb.AppendByte((n >> 8 & 0xFF) as U8)
-		sb.AppendByte((n & 0xFF) as U8)
-	} else {
-		sb.AppendByte((maskBit | 127) as U8)
-		let u = n as U64
-		sb.AppendByte((u >> 56 as U64 & 0x7F as U64) as U8)
-		sb.AppendByte((u >> 48 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u >> 40 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u >> 32 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u >> 24 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u >> 16 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u >> 8 as U64 & 0xFF as U64) as U8)
-		sb.AppendByte((u & 0xFF as U64) as U8)
-	}
-
-	if masked {
-		sb.AppendByte(maskKey[0])
-		sb.AppendByte(maskKey[1])
-		sb.AppendByte(maskKey[2])
-		sb.AppendByte(maskKey[3])
-	}
-}
-
-fun AppendPayloadBytesSb(sb: StringBuilder, payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {
-	let n = payload.Len()
-	var i = 0
-	if masked {
-		for i < n {
-			sb.AppendByte(payload[i] ^ maskKey[i & 3])
-			i += 1
-		}
-	} else {
-		for i < n {
-			sb.AppendByte(payload[i])
-			i += 1
-		}
-	}
 }
 
 fun EncodeFrameWire(frame: Frame) -> String ! String {
 	try ValidateFrameForSend(frame)
-	let sb = StringBuilder.New()
-	AppendFrameHeaderSb(sb, frame.fin, frame.opcode, frame.masked, frame.maskKey, frame.payload.Len())
-	AppendPayloadBytesSb(sb, frame.payload, frame.masked, frame.maskKey)
-	.Ok(sb.Build())
+	let n = frame.payload.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked) + n)
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
+	AppendFramePayloadBytes(out, frame.payload, frame.masked, frame.maskKey)
+	.Ok(String.FromBytes(out[0..out.Len()]))
 }
 
 fun EncodeTextWire(text: String, masked: Bool, maskKey: Array[U8, 4]) -> String {
-	let sb = StringBuilder.New()
-	AppendFrameHeaderSb(sb, true, .Text, masked, maskKey, text.Len())
-	if masked {
-		var i = 0
-		for i < text.Len() {
-			sb.AppendByte(text.ByteAt(i) ^ maskKey[i & 3])
-			i += 1
+	let n = text.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, masked) + n)
+	AppendFrameHeaderBytes(out, true, .Text, masked, maskKey, n)
+	if n > 0 {
+		if masked {
+			out.Reserve(n)
+			var i = 0
+			for i < n {
+				out.Push(text.ByteAt(i) ^ maskKey[i & 3])
+				i += 1
+			}
+		} else {
+			out.AppendSlice(text.Bytes())
 		}
-	} else {
-		sb.Append(text)
 	}
-	sb.Build()
+	String.FromBytes(out[0..out.Len()])
 }
 
 /// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
@@ -1216,11 +1218,7 @@ def Assembler {
 			self.Reset()
 			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
 		}
-		var i = 0
-		for i < frame.payload.Len() {
-			self.buffer.Push(frame.payload[i])
-			i += 1
-		}
+		AppendBytes(self.buffer, frame.payload)
 		if !frame.fin { return .Ok(.None) }
 
 		let op = self.msgOpcode
@@ -1287,11 +1285,7 @@ def Assembler {
 			self.Reset()
 			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
 		}
-		var i = 0
-		for i < frame.payload.Len() {
-			self.buffer.Push(frame.payload[i])
-			i += 1
-		}
+		AppendBytes(self.buffer, frame.payload)
 		if !frame.fin { return .Ok(.None) }
 
 		let op = self.msgOpcode
@@ -1579,8 +1573,14 @@ def Conn {
 			self.readPos = 0
 			return
 		}
+		// Head-offset buffer: reclaim the consumed prefix only after enough bytes have been
+		// consumed (or the prefix dominates), using one batched copy instead of shifting on
+		// every receive. Each byte is copied amortized O(1) across the stream.
 		if pos >= WS_COMPACT_THRESHOLD_BYTES || pos * 2 >= total {
-			self.readBuf = SliceBytes(self.readBuf, pos, total)
+			let remaining = total - pos
+			let next: List[U8] = List[U8].WithCapacity(remaining)
+			next.AppendSlice(self.readBuf[pos..total])
+			self.readBuf = next
 			self.readPos = 0
 		}
 	}
@@ -1740,10 +1740,7 @@ def Conn {
 					}
 				}
 				.None => {
-					if self.readPos > 0 {
-						self.readBuf = SliceBytes(self.readBuf, self.readPos, self.readBuf.Len())
-						self.readPos = 0
-					}
+					self.CompactReadBuf()
 					let chunkSize = if self.recvChunkBytes > 0 { self.recvChunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
 					let chunk = match self.stream.Recv(chunkSize) {
 						.Ok(c) => c
@@ -1775,6 +1772,7 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 	let key = try GenerateClientKeySecure()
 	let ip = try net.ResolveHost(u.host)
 	var stream = try net.TcpStream.Connect(ip, u.port)
+	_ = stream.SetNoDelay(true)
 	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, subprotocol, extraHeaders)
 	if let .Err(e) = SendAllString(stream, reqWire) {
 		stream.Close()
@@ -1823,6 +1821,7 @@ pub fun Connect(wsUrl: String) -> Conn ! String {
 @When(BuildTarget.HAS_NET)
 pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]) -> Conn ! String {
 	var stream = conn
+	_ = stream.SetNoDelay(true)
 	let respWire = match UpgradeRequest(req) {
 		.Ok(w) => w
 		.Err(e) => {
@@ -1855,6 +1854,7 @@ pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]
 @When(BuildTarget.HAS_NET)
 pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 	var stream = conn
+	_ = stream.SetNoDelay(true)
 	let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
 		.Ok(p) => p
 		.Err(e) => {

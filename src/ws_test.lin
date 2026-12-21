@@ -2133,3 +2133,239 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 	t.Assert(respHead.0.Contains("Sec-WebSocket-Version: 13"), "400 response must advertise Sec-WebSocket-Version: 13")
 	clientStream.Close()
 }
+
+fun BytesEqualForTest(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
+	var key = Array[U8, 4].Zero()
+	key[0] = 0x07 as U8
+	key[1] = 0x0B as U8
+	key[2] = 0x0D as U8
+	key[3] = 0x11 as U8
+	let sizes: List[I64] = [126, 65536, 131073]
+	var si = 0
+	for si < sizes.Len() {
+		let n = sizes[si]
+		let payload: List[U8] = List[U8].WithCapacity(n)
+		var i = 0
+		for i < n {
+			payload.Push((i * 37 + 11 & 0xFF) as U8)
+			i += 1
+		}
+		let frames: List[Frame] = [Frame.New(true, .Binary, payload), Frame.NewMasked(true, .Binary, key, payload)]
+		var fi = 0
+		for fi < frames.Len() {
+			let f = frames[fi]
+			let encoded = match EncodeFrame(f) {
+				.Ok(b) => b
+				.Err(e) => {
+					t.Fail(e)
+					List[U8].New()
+				}
+			}
+			let wire = match EncodeFrameWire(f) {
+				.Ok(w) => w
+				.Err(e) => {
+					t.Fail(e)
+					""
+				}
+			}
+			t.Assert(BytesEqualForTest(encoded, StringToBytes(wire)), "EncodeFrameWire must match EncodeFrame for large payloads")
+			let lenBytes = if n < 126 {
+				0
+			} else if n <= 65535 {
+				2
+			} else {
+				8
+			}
+			let maskBytes = if f.masked { 4 } else { 0 }
+			t.Equal(encoded.Len(), 2 + lenBytes + maskBytes + n)
+			let decoded = match DecodeFrame(encoded, f.masked, 262144) {
+				.Ok(.Some(pair)) => pair.0
+				.Ok(.None) => {
+					t.Fail("expected complete large frame")
+					Frame.New(true, .Binary, List[U8].New())
+				}
+				.Err(e) => {
+					t.Fail(e)
+					Frame.New(true, .Binary, List[U8].New())
+				}
+			}
+			t.Equal(decoded.payload.Len(), n)
+			t.Assert(BytesEqualForTest(decoded.payload, payload), "decoded large payload must match source bytes")
+			fi += 1
+		}
+		if n == 131073 {
+			let masked = MaskSlice(payload, 0, n, key)
+			var maskOk = true
+			var mi = 0
+			for mi < n {
+				if masked[mi] != payload[mi] ^ key[mi & 3] {
+					maskOk = false
+					break
+				}
+				mi += 1
+			}
+			t.Assert(maskOk, "MaskSlice must apply exact 32-bit rolling XOR over large payloads")
+			t.Assert(BytesEqualForTest(ApplyMask(masked, key), payload), "ApplyMask must be symmetric over large payloads")
+
+			let dst: List[U8] = List[U8].WithCapacity(3 + n)
+			dst.Push(9 as U8)
+			dst.Push(8 as U8)
+			dst.Push(7 as U8)
+			MaskInto(dst, payload, 0, n, key)
+			t.Equal(dst.Len(), 3 + n)
+			t.Equal(dst[0], 9 as U8)
+			t.Equal(dst[2], 7 as U8)
+			var intoOk = true
+			var ii = 0
+			for ii < n {
+				if dst[3 + ii] != masked[ii] {
+					intoOk = false
+					break
+				}
+				ii += 1
+			}
+			t.Assert(intoOk, "MaskInto must append exactly the masked payload after existing bytes")
+		}
+		si += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
+	let pair = match NewLoopbackWsPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var client = pair.0
+	var server = pair.1.WithRecvChunkBytes(97)
+	client.SetWriteTimeoutMs(15000)
+	server.SetReadTimeoutMs(15000)
+
+	var key = Array[U8, 4].Zero()
+	key[0] = 0x07 as U8
+	key[1] = 0x0B as U8
+	key[2] = 0x0D as U8
+	key[3] = 0x11 as U8
+	let smallA = StringToBytes("first-part")
+	let smallB = StringToBytes("middle-part")
+	let smallC = StringToBytes("last-part")
+	let bigA: List[U8] = List[U8].WithCapacity(70003)
+	var i = 0
+	for i < 70003 {
+		bigA.Push((i * 53 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let bigB: List[U8] = List[U8].WithCapacity(70001)
+	i = 0
+	for i < 70001 {
+		bigB.Push((i * 41 + 29 & 0xFF) as U8)
+		i += 1
+	}
+
+	let frames: List[Frame] = [Frame.NewMasked(true, .Text, key, smallA), Frame.NewMasked(true, .Binary, key, bigA), Frame.NewMasked(true, .Text, key, smallB), Frame.NewMasked(true, .Binary, key, bigB), Frame.NewMasked(true, .Text, key, smallC)]
+	let wire: List[U8] = List[U8].WithCapacity(140100)
+	var fi = 0
+	for fi < frames.Len() {
+		let enc = match EncodeFrame(frames[fi]) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e)
+				List[U8].New()
+			}
+		}
+		wire.AppendSlice(enc[0..enc.Len()])
+		fi += 1
+	}
+	let wireStr = BytesToString(wire)
+	let senderConn = client
+	let senderTask = spawn {
+		match SendAllString(senderConn.stream, wireStr) {
+			.Ok(_) => "ok"
+			.Err(e) => "send err: " + e
+		}
+	}
+
+	var ok = true
+	match server.ReadEvent() {
+		.Ok(.Text(msg)) => {
+			if msg != "first-part" {
+				ok = false
+			}
+		}
+		.Ok(_) => {
+			ok = false
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	match server.ReadEvent() {
+		.Ok(.Binary(data)) => {
+			if data.Len() != bigA.Len() || !BytesEqualForTest(data, bigA) {
+				ok = false
+			}
+		}
+		.Ok(_) => {
+			ok = false
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	match server.ReadEvent() {
+		.Ok(.Text(msg)) => {
+			if msg != "middle-part" {
+				ok = false
+			}
+		}
+		.Ok(_) => {
+			ok = false
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	match server.ReadEvent() {
+		.Ok(.Binary(data)) => {
+			if data.Len() != bigB.Len() || !BytesEqualForTest(data, bigB) {
+				ok = false
+			}
+		}
+		.Ok(_) => {
+			ok = false
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	match server.ReadEvent() {
+		.Ok(.Text(msg)) => {
+			if msg != "last-part" {
+				ok = false
+			}
+		}
+		.Ok(_) => {
+			ok = false
+		}
+		.Err(_) => {
+			ok = false
+		}
+	}
+	t.Assert(ok, "server must decode concatenated large frames intact across tiny fragmented receives")
+	let sendRes = senderTask.Join()
+	t.Equal(sendRes, "ok")
+	client.Shutdown()
+	server.Shutdown()
+}
