@@ -1,5 +1,6 @@
 //! Pure-Lin RFC 6455 WebSocket frame codec, handshake verifier, fragmentation assembler, and `std.net` client/server.
 
+import core.atomic
 import std.encoding
 import std.http
 import std.net
@@ -248,11 +249,17 @@ struct MaskKeyPoolState {
 	pos: I64
 }
 
-// Lazily initialized CSPRNG output buffer shared by all connections. Mutex-guarded so concurrent
-// senders each receive a distinct, non-overlapping 4-byte slice of OS CSPRNG output.
+// Lazily initialized CSPRNG output buffer shared by all connections. Guarded by an atomic lock so
+// concurrent senders each receive a distinct, non-overlapping 4-byte slice of OS CSPRNG output.
 // Gated on HAS_THREADS: single-threaded targets (e.g. wasm32-wasi) use the direct path below.
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
+// dependency package gets an undersized valBuf. Keep the lock and cache as separate
+// literal-initialized globals instead.
 @When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
-let maskKeyPoolMu: Mutex[?MaskKeyPoolState] = Mutex[?MaskKeyPoolState].New(.None)
+unsafe var maskKeyPoolLock: atomic.Bool = atomic.Bool.New(false)
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+unsafe var maskKeyPoolState: ?MaskKeyPoolState = .None
 
 @When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
 fun NextMaskKeyInPool(var state: MaskKeyPoolState) -> ?Array[U8, 4] {
@@ -303,23 +310,45 @@ fun TakeMaskKeyFromPool(var state: MaskKeyPoolState) -> Array[U8, 4] ! String {
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
 	let outKey = box Array[U8, 4].Zero()
 	let outErr = box ""
-	maskKeyPoolMu.With((slot) => {
-		var state = match *slot {
-			.Some(v) => v
-			.None => MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
-		}
-		match TakeMaskKeyFromPool(var state) {
-			.Ok(key) => {
-				*outKey = key
+	let locked = box false
+	unsafe {
+		if maskKeyPoolLock.CompareExchange(false, true) {
+			let cur = maskKeyPoolState
+			var state = match cur {
+				.Some(v) => v
+				.None => MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
 			}
-			.Err(e) => {
-				*outErr = e
+			match TakeMaskKeyFromPool(var state) {
+				.Ok(key) => {
+					*outKey = key
+				}
+				.Err(e) => {
+					*outErr = e
+				}
 			}
+			maskKeyPoolState = .Some(state)
+			maskKeyPoolLock.Store(false)
+			*locked = true
 		}
-		*slot = .Some(state)
-	})
-	if *outErr != "" { return .Err(*outErr) }
-	.Ok(*outKey)
+	}
+	if *locked {
+		if *outErr != "" { return .Err(*outErr) }
+		return .Ok(*outKey)
+	}
+	// Lock contended: draw directly from the OS CSPRNG instead of spinning on a cooperative lock.
+	let raw = match rand.RandomBytes(4) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+	}
+	if raw.Len() < 4 {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = raw[0]
+	key[1] = raw[1]
+	key[2] = raw[2]
+	key[3] = raw[3]
+	.Ok(key)
 }
 
 /// Single-threaded variant of `GenerateMaskKeySecure` (no mutex/pool): draws 4 bytes directly.
