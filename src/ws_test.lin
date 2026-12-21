@@ -1677,3 +1677,215 @@ fun TestConcurrentSendNoInterleave(t: ^testing.Test) {
 	t.Assert(allSent, "all concurrent sender tasks must complete without error")
 	t.Assert(serverTask.Join(), "server must receive 1600 intact non-interleaved frames in per-sender order")
 }
+
+fun BenchMakePayload(n: I64) -> List[U8] {
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		payload.Push((i * 29 + 7 & 255) as U8)
+		i += 1
+	}
+	payload
+}
+
+fun BenchMakeMaskKey() -> Array[U8, 4] {
+	var key = Array[U8, 4].Zero()
+	key[0] = 7 as U8
+	key[1] = 11 as U8
+	key[2] = 13 as U8
+	key[3] = 17 as U8
+	key
+}
+
+@Bench
+fun BenchWsEncodeFrame64BMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(64)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrame64BUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(64)
+	let frame = Frame.New(true, .Binary, payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrame256BMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(256)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrame256BUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(256)
+	let frame = Frame.New(true, .Binary, payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrame1KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrame1KBUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let frame = Frame.New(true, .Binary, payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrame(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame64BMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(64)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, true, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame64BUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(64)
+	let frame = Frame.New(true, .Binary, payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, false, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame256BMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(256)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, true, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame256BUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(256)
+	let frame = Frame.New(true, .Binary, payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, false, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame1KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, true, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrame1KBUnmasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let frame = Frame.New(true, .Binary, payload)
+	let wire = match EncodeFrame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match DecodeFrame(wire, false, 131072) {
+			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeFrameWire1KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match EncodeFrameWire(frame) {
+			.Ok(w) => b.Keep(w.Len())
+			.Err(_) => {}
+		}
+	})
+}
