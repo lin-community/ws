@@ -124,6 +124,13 @@ pub fun Main() -> I64 {
 - Top-level close-code constants (`ws.NORMAL_CLOSURE`, `ws.GOING_AWAY`, ...) are aliases of the canonical `ws.CloseCode.*` constants.
 - `DecodeFrameAt` / `DecodeFrame` copy (and unmask) the frame payload into a fresh `List[U8]` because `Frame.payload` is an owning public `List[U8]` field. This is intentional for API compatibility; callers needing a zero-copy payload view can retain their own receive buffer and slice offsets alongside the decoded frame.
 
+## Known Limitations
+
+- **Plaintext transport only**: supports `ws://` connections; `wss://` (TLS) is not implemented.
+- **No connection timeouts**: `Conn` does not provide read or write timeouts.
+- **Concurrent sends**: `SendFrame` is not internally locked; concurrent sends on one `Conn` can interleave frames on the wire.
+- **Subprotocol validation**: the handshake does not validate the negotiated subprotocol value.
+
 ## License
 
 Apache-2.0
