@@ -1,0 +1,197 @@
+//! RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
+
+pub enum Event {
+	Text(String)
+	Binary(List[U8])
+	Ping(List[U8])
+	Pong(List[U8])
+	Close(I64, String)
+}
+
+/// RFC 6455 §5.4 stateful message fragmentation assembler with interleaved control-frame support and UTF-8 validation.
+pub struct Assembler {
+	inProgress: Bool
+	msgOpcode: Opcode
+	buffer: List[U8]
+	pub maxMessageBytes: I64
+}
+
+def Assembler {
+	/// Creates an `Assembler` with `DEFAULT_MAX_PAYLOAD_BYTES` (16 MiB).
+	pub fun New() -> Assembler {
+		let empty: List[U8] = []
+		Assembler{
+			inProgress: false
+			msgOpcode: .Continuation
+			buffer: empty
+			maxMessageBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		}
+	}
+
+	/// Creates an `Assembler` with a custom `maxMessageBytes` limit.
+
+	pub fun WithMaxBytes(maxMessageBytes: I64) -> Assembler {
+		let empty: List[U8] = []
+		Assembler{
+			inProgress: false
+			msgOpcode: .Continuation
+			buffer: empty
+			maxMessageBytes: maxMessageBytes
+		}
+	}
+
+	/// Returns `true` while a fragmented data message is currently mid-reassembly.
+
+	pub fun IsFragmented(self) -> Bool {
+		self.inProgress
+	}
+
+	/// Clears any partial fragmented message state.
+
+	pub fun Reset(var self) {
+		self.inProgress = false
+		self.msgOpcode = .Continuation
+		self.buffer.Clear()
+	}
+
+	/// Feeds a decoded `Frame` into the fragmentation state machine:
+	/// - Control frames (`Ping`, `Pong`, `Close`) are validated and emitted immediately even mid-fragmentation.
+	/// - Initial/continuation fragments return `.Ok(.None)` until the final `fin == true` frame completes the message.
+	/// - Completed `Text` messages and `Close` reasons are strictly validated as RFC 3629 UTF-8.
+
+	pub fun Feed(var self, frame: Frame) -> ?Event ! String {
+		if frame.opcode.IsControl() {
+			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if frame.payload.Len() > 125 {
+				return .Err("ws: control frame payload exceeds 125 bytes")
+			}
+			match frame.opcode {
+				.Ping => return .Ok(.Some(Event.Ping(CloneBytes(frame.payload))))
+				.Pong => return .Ok(.Some(Event.Pong(CloneBytes(frame.payload))))
+				.Close => {
+					try ValidateClosePayload(frame.payload)
+					if frame.payload.Len() == 0 {
+						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
+					}
+					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
+					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
+				}
+				_ => return .Err("ws: unexpected control opcode")
+			}
+		}
+
+		if frame.opcode.IsData() {
+			if self.inProgress {
+				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+			}
+			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
+				return .Err("ws: message payload exceeds maxMessageBytes limit")
+			}
+			if frame.fin {
+				if frame.opcode == .Text {
+					if !IsValidUtf8(frame.payload) {
+						return .Err("ws: invalid UTF-8 in Text message")
+					}
+					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
+				}
+				return .Ok(.Some(Event.Binary(CloneBytes(frame.payload))))
+			}
+			self.inProgress = true
+			self.msgOpcode = frame.opcode
+			self.buffer = CloneBytes(frame.payload)
+			return .Ok(.None)
+		}
+
+		// Opcode.Continuation
+		if !self.inProgress {
+			return .Err("ws: unexpected Continuation frame without active fragmented message")
+		}
+		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+			self.Reset()
+			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+		}
+		AppendBytes(self.buffer, frame.payload)
+		if !frame.fin { return .Ok(.None) }
+
+		let op = self.msgOpcode
+		let completed = CloneBytes(self.buffer)
+		self.Reset()
+		if op == .Text {
+			if !IsValidUtf8(completed) {
+				return .Err("ws: invalid UTF-8 in reassembled Text message")
+			}
+			return .Ok(.Some(Event.Text(BytesToString(completed))))
+		}
+		.Ok(.Some(Event.Binary(completed)))
+	}
+
+	fun FeedOwned(var self, frame: Frame) -> ?Event ! String {
+		if frame.opcode.IsControl() {
+			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if frame.payload.Len() > 125 {
+				return .Err("ws: control frame payload exceeds 125 bytes")
+			}
+			match frame.opcode {
+				.Ping => return .Ok(.Some(Event.Ping(frame.payload)))
+				.Pong => return .Ok(.Some(Event.Pong(frame.payload)))
+				.Close => {
+					try ValidateClosePayload(frame.payload)
+					if frame.payload.Len() == 0 {
+						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
+					}
+					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
+					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
+				}
+				_ => return .Err("ws: unexpected control opcode")
+			}
+		}
+
+		if frame.opcode.IsData() {
+			if self.inProgress {
+				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+			}
+			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
+				return .Err("ws: message payload exceeds maxMessageBytes limit")
+			}
+			if frame.fin {
+				if frame.opcode == .Text {
+					if !IsValidUtf8(frame.payload) {
+						return .Err("ws: invalid UTF-8 in Text message")
+					}
+					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
+				}
+				return .Ok(.Some(Event.Binary(frame.payload)))
+			}
+			self.inProgress = true
+			self.msgOpcode = frame.opcode
+			self.buffer = CloneBytes(frame.payload)
+			return .Ok(.None)
+		}
+
+		// Opcode.Continuation
+		if !self.inProgress {
+			return .Err("ws: unexpected Continuation frame without active fragmented message")
+		}
+		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+			self.Reset()
+			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+		}
+		AppendBytes(self.buffer, frame.payload)
+		if !frame.fin { return .Ok(.None) }
+
+		let op = self.msgOpcode
+		let completed = self.buffer
+		let empty: List[U8] = []
+		self.buffer = empty
+		self.Reset()
+		if op == .Text {
+			if !IsValidUtf8(completed) {
+				return .Err("ws: invalid UTF-8 in reassembled Text message")
+			}
+			return .Ok(.Some(Event.Text(BytesToString(completed))))
+		}
+		.Ok(.Some(Event.Binary(completed)))
+	}
+}

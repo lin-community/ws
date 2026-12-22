@@ -1,0 +1,383 @@
+//! RFC 6455 connection (`Conn`) over `Transport` with buffered reads, timeouts, and serialized writes.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.mem
+import std.http
+import std.io
+import std.net
+import std.strings
+import std.time
+
+@When(BuildTarget.HAS_THREADS)
+type ConnWriteLock = Channel[Bool]
+
+@When(!BuildTarget.HAS_THREADS)
+type ConnWriteLock = Bool
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun NewConnWriteLock() -> ConnWriteLock {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	sem
+}
+
+@When(BuildTarget.HAS_NET && !BuildTarget.HAS_THREADS)
+fun NewConnWriteLock() -> ConnWriteLock {
+	false
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LockWrite(sem: ConnWriteLock) {
+	_ = <-sem
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun UnlockWrite(sem: ConnWriteLock) {
+	_ = sem.TrySend(true)
+}
+
+@When(BuildTarget.HAS_NET && !BuildTarget.HAS_THREADS)
+fun LockWrite(sem: ConnWriteLock) {
+	_ = sem
+}
+
+@When(BuildTarget.HAS_NET && !BuildTarget.HAS_THREADS)
+fun UnlockWrite(sem: ConnWriteLock) {
+	_ = sem
+}
+
+/// A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
+@When(BuildTarget.HAS_NET)
+pub struct Conn {
+	stream: net.TcpStream
+	pub isClient: Bool
+	readBuf: List[U8]
+	readPos: I64
+	assembler: Assembler
+	pub maxFrameBytes: I64
+	pub recvChunkBytes: I64
+	headers: Map[String, String]
+	path: String
+	closed: Bool
+	closeSent: Bool
+	writeSem: ConnWriteLock
+	/// Optional unified transport; legacy plain-TCP struct literals leave this `.None` and fall back to `stream`.
+	transport: ?Transport = .None
+}
+
+@When(BuildTarget.HAS_NET)
+def Conn {
+	fun ReadTransport(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		match self.transport {
+			.Some(t0) => {
+				var t = t0
+				let res = t.ReadInto(buf, max)
+				self.transport = .Some(t)
+				res
+			}
+			.None => {
+				var t = Transport.Plain(self.stream)
+				t.ReadInto(buf, max)
+			}
+		}
+	}
+
+	fun WriteTransportString(var self, text: String) -> Unit ! io.IoError {
+		LockWrite(self.writeSem)
+		let res = match self.transport {
+			.Some(t0) => {
+				var t = t0
+				let r = t.WriteString(text)
+				self.transport = .Some(t)
+				r
+			}
+			.None => {
+				var t = Transport.Plain(self.stream)
+				t.WriteString(text)
+			}
+		}
+		UnlockWrite(self.writeSem)
+		res
+	}
+
+	fun WriteTransportList(var self, data: List[U8]) -> Unit ! io.IoError {
+		LockWrite(self.writeSem)
+		let res = match self.transport {
+			.Some(t0) => {
+				var t = t0
+				let r = t.WriteBytes(data)
+				self.transport = .Some(t)
+				r
+			}
+			.None => {
+				var t = Transport.Plain(self.stream)
+				t.WriteBytes(data)
+			}
+		}
+		UnlockWrite(self.writeSem)
+		res
+	}
+
+	fun BuildOutgoingFrame(var self, opcode: Opcode, payload: List[U8]) -> Frame ! String {
+		if self.isClient {
+			let key = try GenerateMaskKeySecure()
+			return .Ok(Frame.NewMasked(true, opcode, key, payload))
+		}
+		.Ok(Frame.New(true, opcode, payload))
+	}
+
+	/// Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
+
+	pub fun Headers(self) -> Map[String, String] {
+		self.headers
+	}
+
+	/// Returns the HTTP request path negotiated during the opening handshake.
+
+	pub fun Path(self) -> String {
+		self.path
+	}
+
+	/// Returns `true` if the connection has been closed.
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		let timeoutMs = if ms > 0 { ms } else { 0 }
+		self.stream.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+	}
+
+	/// Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		let timeoutMs = if ms > 0 { ms } else { 0 }
+		self.stream.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
+	}
+
+	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
+	pub fun WithRecvChunkBytes(self, chunkBytes: I64) -> Conn {
+		var copy = self
+		copy.recvChunkBytes = if chunkBytes > 0 { chunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
+		copy
+	}
+
+	fun CompactReadBuf(var self) {
+		let pos = self.readPos
+		if pos <= 0 { return }
+		let total = self.readBuf.Len()
+		if pos >= total {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		// Head-offset buffer: reclaim the consumed prefix only after enough bytes have been
+		// consumed (or the prefix dominates) with an in-place front compaction that reuses the
+		// existing buffer allocation. Each byte is copied amortized O(1) across the stream.
+		if pos >= WS_COMPACT_THRESHOLD_BYTES || pos * 2 >= total {
+			let remaining = total - pos
+			fixed (self.readBuf) {
+				unsafe {
+					mem.Move(self.readBuf.AsPtr(), self.readBuf.AsPtr() + pos, remaining)
+					self.readBuf.SetLen(remaining)
+				}
+			}
+			self.readPos = 0
+		}
+	}
+
+	fun SendWire(var self, wire: String) -> Unit ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		match self.WriteTransportString(wire) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.Shutdown()
+				.Err(e.ToString())
+			}
+		}
+	}
+
+	fun SendBytes(var self, data: List[U8]) -> Unit ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		match self.WriteTransportList(data) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.Shutdown()
+				.Err(e.ToString())
+			}
+		}
+	}
+
+	/// Encodes and writes a raw `Frame` over the underlying transport without a `String` copy.
+	///
+	/// Any transport write failure marks the connection closed (via `Shutdown`) so subsequent
+	/// operations fail fast on a broken connection. Frame validation errors do not close it.
+	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		let wire = match EncodeFrame(frame) {
+			.Ok(w) => w
+			.Err(e) => return .Err(e)
+		}
+		self.SendBytes(wire)
+	}
+
+	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
+		if self.closed || self.closeSent { return .Ok(.()) }
+		let frame = try self.BuildOutgoingFrame(.Close, payload)
+		self.closeSent = true
+		self.SendFrame(frame)
+	}
+
+	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
+
+	pub fun SendText(var self, text: String) -> Unit ! String {
+		if !text.IsValidUtf8() {
+			return .Err("ws: SendText payload must be valid UTF-8")
+		}
+		let masked = self.isClient
+		var maskKey = Array[U8, 4].Zero()
+		if masked {
+			maskKey = match GenerateMaskKeySecure() {
+				.Ok(k) => k
+				.Err(e) => return .Err(e)
+			}
+		}
+		let wire = EncodeTextWire(text, masked, maskKey)
+		self.SendWire(wire)
+	}
+
+	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
+
+	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! String {
+		let frame = try self.BuildOutgoingFrame(.Binary, payload)
+		self.SendFrame(frame)
+	}
+
+	/// Sends a `Ping` control frame (`<= 125` bytes).
+
+	pub fun SendPing(var self, payload: List[U8]) -> Unit ! String {
+		let frame = try self.BuildOutgoingFrame(.Ping, payload)
+		self.SendFrame(frame)
+	}
+
+	/// Sends a `Pong` control frame (`<= 125` bytes).
+
+	pub fun SendPong(var self, payload: List[U8]) -> Unit ! String {
+		let frame = try self.BuildOutgoingFrame(.Pong, payload)
+		self.SendFrame(frame)
+	}
+
+	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
+	pub fun Close(var self, code: I64, reason: String) -> Unit ! String {
+		let unmaskedClose = try Frame.Close(code, reason)
+		let res = self.SendCloseOnce(unmaskedClose.payload)
+		self.Shutdown()
+		res
+	}
+
+	/// Immediately closes the underlying transport without sending a close frame.
+
+	pub fun Shutdown(var self) {
+		if !self.closed {
+			self.closed = true
+			match self.transport {
+				.Some(t0) => {
+					var t = t0
+					t.Close()
+					self.transport = .Some(t)
+				}
+				.None => {}
+			}
+			self.stream.Close()
+		}
+	}
+
+	fun FailProtocol(var self, err: String) {
+		if !self.closed && !self.closeSent {
+			let code = if err.Contains("UTF-8") {
+				CloseCode.INVALID_PAYLOAD
+			} else if err.Contains("max") {
+				CloseCode.MESSAGE_TOO_BIG
+			} else {
+				CloseCode.PROTOCOL_ERROR
+			}
+			let payload = BuildCloseReplyPayload(code)
+			_ = self.SendCloseOnce(payload)
+		}
+		self.Shutdown()
+	}
+
+	/// Reads the next reassembled `Event` from the WebSocket connection:
+	/// - Automatically replies with a matching `Pong` frame whenever a `Ping` frame arrives.
+	/// - Automatically echoes a `Close` response frame and closes the underlying stream on peer `Close`.
+
+	pub fun ReadEvent(var self) -> Event ! String {
+		if self.closed { return .Err("ws: connection is closed") }
+		for {
+			let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.FailProtocol(e)
+					return .Err(e)
+				}
+			}
+			match decoded {
+				.Some(pair) => {
+					let frame = pair.0
+					self.readPos = pair.1
+					self.CompactReadBuf()
+					let maybeEv = match self.assembler.FeedOwned(frame) {
+						.Ok(v) => v
+						.Err(e) => {
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+					}
+					if let .Some(ev) = maybeEv {
+						match ev {
+							.Ping(data) => {
+								if !self.closeSent {
+									match self.SendPong(data) {
+										.Ok(_) => {}
+										.Err(e) => {
+											self.Shutdown()
+											return .Err(e)
+										}
+									}
+								}
+								return .Ok(Event.Ping(data))
+							}
+							.Close(code, reason) => {
+								if !self.closeSent {
+									let replyPayload = BuildCloseReplyPayload(code)
+									_ = self.SendCloseOnce(replyPayload)
+								}
+								self.Shutdown()
+								return .Ok(Event.Close(code, reason))
+							}
+							_ => return .Ok(ev)
+						}
+					}
+				}
+				.None => {
+					self.CompactReadBuf()
+					let chunkSize = if self.recvChunkBytes > 0 { self.recvChunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
+					let n = match self.ReadTransport(self.readBuf, chunkSize) {
+						.Ok(c) => c
+						.Err(e) => {
+							if e.kind == .TimedOut { return .Err(ERR_READ_TIMEOUT) }
+							self.Shutdown()
+							return .Err(e.ToString())
+						}
+					}
+					if n == 0 {
+						self.Shutdown()
+						return .Err("ws: unexpected EOF on WebSocket stream")
+					}
+				}
+			}
+		}
+		.Err("ws: connection closed")
+	}
+}

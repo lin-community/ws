@@ -1,0 +1,370 @@
+//! RFC 6455 §5.2 wire frame codec, close payload validation, and incremental encoder/decoder.
+
+pub struct Frame {
+	pub fin: Bool
+	pub opcode: Opcode
+	pub masked: Bool
+	pub maskKey: Array[U8, 4]
+	pub payload: List[U8]
+}
+
+def Frame {
+	/// Constructs an unmasked `Frame`.
+	pub fun New(fin: Bool, opcode: Opcode, payload: List[U8]) -> Frame {
+		Frame{
+			fin: fin
+			opcode: opcode
+			masked: false
+			maskKey: Array[U8, 4].Zero()
+			payload: payload
+		}
+	}
+
+	/// Constructs a masked `Frame` with explicit 4-byte `maskKey`.
+
+	pub fun NewMasked(fin: Bool, opcode: Opcode, maskKey: Array[U8, 4], payload: List[U8]) -> Frame {
+		Frame{
+			fin: fin
+			opcode: opcode
+			masked: true
+			maskKey: maskKey
+			payload: payload
+		}
+	}
+
+	/// Constructs a single unmasked `Text` frame.
+
+	pub fun Text(text: String) -> Frame {
+		Frame.New(true, .Text, StringToBytes(text))
+	}
+
+	/// Constructs a single masked `Text` frame.
+
+	pub fun TextMasked(text: String, maskKey: Array[U8, 4]) -> Frame {
+		Frame.NewMasked(true, .Text, maskKey, StringToBytes(text))
+	}
+
+	/// Constructs a single unmasked `Binary` frame.
+
+	pub fun Binary(data: List[U8]) -> Frame {
+		Frame.New(true, .Binary, CloneBytes(data))
+	}
+
+	/// Constructs a single masked `Binary` frame.
+
+	pub fun BinaryMasked(data: List[U8], maskKey: Array[U8, 4]) -> Frame {
+		Frame.NewMasked(true, .Binary, maskKey, CloneBytes(data))
+	}
+
+	/// Constructs an unmasked `Ping` control frame.
+
+	pub fun Ping(data: List[U8]) -> Frame {
+		Frame.New(true, .Ping, CloneBytes(data))
+	}
+
+	/// Constructs an unmasked `Pong` control frame.
+
+	pub fun Pong(data: List[U8]) -> Frame {
+		Frame.New(true, .Pong, CloneBytes(data))
+	}
+
+	/// Constructs an empty-body `Close` control frame.
+
+	pub fun EmptyClose() -> Frame {
+		let empty: List[U8] = []
+		Frame.New(true, .Close, empty)
+	}
+
+	/// Constructs a `Close` control frame with 2-byte big-endian `code` and UTF-8 `reason`.
+	pub fun Close(code: I64, reason: String) -> Frame ! String {
+		let payload = try BuildClosePayload(code, reason)
+		.Ok(Frame.New(true, .Close, payload))
+	}
+}
+
+/// Validates and builds a RFC 6455 Close control frame payload (`2-byte code + UTF-8 reason`).
+pub fun BuildClosePayload(code: I64, reason: String) -> List[U8] ! String {
+	if !CloseCode.IsValidWireCode(code) {
+		return .Err("ws: invalid close code for wire transmission: " + I64ToString(code))
+	}
+	if !reason.IsValidUtf8() { return .Err("ws: close reason must be valid UTF-8") }
+	if 2 + reason.Len() > 125 {
+		return .Err("ws: close control frame payload exceeds 125 bytes")
+	}
+	let payload: List[U8] = []
+	payload.Push((code >> 8 & 0xFF) as U8)
+	payload.Push((code & 0xFF) as U8)
+	AppendStringBytes(payload, reason)
+	.Ok(payload)
+}
+
+/// Builds the 2-byte echo payload for a Close reply, or an empty payload for no-status/invalid codes.
+pub fun BuildCloseReplyPayload(code: I64) -> List[U8] {
+	let payload: List[U8] = []
+	if code != CloseCode.NO_STATUS_RCVD && CloseCode.IsValidWireCode(code) {
+		payload.Push((code >> 8 & 0xFF) as U8)
+		payload.Push((code & 0xFF) as U8)
+	}
+	payload
+}
+
+fun ValidateClosePayload(payload: List[U8]) -> Unit ! String {
+	let n = payload.Len()
+	if n == 0 { return .Ok(.()) }
+	if n == 1 { return .Err("ws: close frame payload cannot be 1 byte") }
+	let code = payload[0] as I64 << 8 | payload[1] as I64
+	if !CloseCode.IsValidWireCode(code) {
+		return .Err("ws: invalid close status code on wire: " + I64ToString(code))
+	}
+	let reasonBytes = SliceBytes(payload, 2, n)
+	if !IsValidUtf8(reasonBytes) {
+		return .Err("ws: invalid UTF-8 in close frame reason")
+	}
+	.Ok(.())
+}
+
+fun ValidateFrameForSend(frame: Frame) -> Unit ! String {
+	if frame.opcode.IsControl() {
+		if !frame.fin {
+			return .Err("ws: control frames must not be fragmented (FIN must be true)")
+		}
+		if frame.payload.Len() > 125 {
+			return .Err("ws: control frame payload length exceeds 125 bytes")
+		}
+		if frame.opcode == .Close {
+			try ValidateClosePayload(frame.payload)
+		}
+	}
+	.Ok(.())
+}
+
+fun FrameHeaderLen(payloadLen: I64, masked: Bool) -> I64 {
+	let lenBytes = if payloadLen < 126 {
+		0
+	} else if payloadLen <= 65535 {
+		2
+	} else {
+		8
+	}
+	let maskBytes = if masked { 4 } else { 0 }
+	2 + lenBytes + maskBytes
+}
+
+fun AppendFrameHeaderBytes(dst: List[U8], fin: Bool, opcode: Opcode, masked: Bool, maskKey: Array[U8, 4], payloadLen: I64) {
+	let n = payloadLen
+	let finBit = if fin { 0x80 } else { 0x00 }
+	dst.Push((finBit | opcode.ToByte() as I64) as U8)
+
+	let maskBit = if masked { 0x80 } else { 0x00 }
+	if n < 126 {
+		dst.Push((maskBit | n) as U8)
+	} else if n <= 65535 {
+		dst.Push((maskBit | 126) as U8)
+		dst.Push((n >> 8 & 0xFF) as U8)
+		dst.Push((n & 0xFF) as U8)
+	} else {
+		dst.Push((maskBit | 127) as U8)
+		let u = n as U64
+		dst.Push((u >> 56 as U64 & 0x7F as U64) as U8)
+		dst.Push((u >> 48 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 40 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 32 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 24 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 16 as U64 & 0xFF as U64) as U8)
+		dst.Push((u >> 8 as U64 & 0xFF as U64) as U8)
+		dst.Push((u & 0xFF as U64) as U8)
+	}
+
+	if masked {
+		dst.Push(maskKey[0])
+		dst.Push(maskKey[1])
+		dst.Push(maskKey[2])
+		dst.Push(maskKey[3])
+	}
+}
+
+fun AppendFramePayloadBytes(dst: List[U8], payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {
+	let n = payload.Len()
+	if n == 0 { return }
+	if masked {
+		MaskInto(dst, payload, 0, n, maskKey)
+		return
+	}
+	AppendBytes(dst, payload)
+}
+
+/// Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
+pub fun EncodeFrameHeader(frame: Frame) -> List[U8] ! String {
+	try ValidateFrameForSend(frame)
+	let n = frame.payload.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked))
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
+	.Ok(out)
+}
+
+/// Returns the RFC 6455 wire payload bytes for `frame` (masked copy when `frame.masked`, otherwise `frame.payload`).
+pub fun EncodeFramePayload(frame: Frame) -> List[U8] {
+	if frame.masked {
+		return MaskSlice(frame.payload, 0, frame.payload.Len(), frame.maskKey)
+	}
+	frame.payload
+}
+
+/// Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
+pub fun EncodeFrame(frame: Frame) -> List[U8] ! String {
+	try ValidateFrameForSend(frame)
+	let n = frame.payload.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked) + n)
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
+	AppendFramePayloadBytes(out, frame.payload, frame.masked, frame.maskKey)
+	.Ok(out)
+}
+
+fun EncodeFrameWire(frame: Frame) -> String ! String {
+	try ValidateFrameForSend(frame)
+	let n = frame.payload.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, frame.masked) + n)
+	AppendFrameHeaderBytes(out, frame.fin, frame.opcode, frame.masked, frame.maskKey, n)
+	AppendFramePayloadBytes(out, frame.payload, frame.masked, frame.maskKey)
+	.Ok(String.FromBytes(out[0..out.Len()]))
+}
+
+fun EncodeTextWire(text: String, masked: Bool, maskKey: Array[U8, 4]) -> String {
+	let n = text.Len()
+	let out: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, masked) + n)
+	AppendFrameHeaderBytes(out, true, .Text, masked, maskKey, n)
+	if n > 0 {
+		if masked {
+			out.Reserve(n)
+			var i = 0
+			for i < n {
+				out.Push(text.ByteAt(i) ^ maskKey[i & 3])
+				i += 1
+			}
+		} else {
+			out.AppendSlice(text.Bytes())
+		}
+	}
+	String.FromBytes(out[0..out.Len()])
+}
+
+/// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
+/// - Returns `.Ok(.None)` when `buf[offset..]` contains an incomplete frame prefix and needs more bytes.
+/// - Returns `.Ok(.Some(.(frame, nextOffset)))` when a full valid frame is decoded (with `frame.payload` unmasked).
+/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
+pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
+	let bufLen = buf.Len()
+	if offset < 0 || offset > bufLen { return .Err("ws: invalid decode offset") }
+	let avail = bufLen - offset
+	if avail < 2 { return .Ok(.None) }
+
+	let b0 = buf[offset] as I64
+	let b1 = buf[offset + 1] as I64
+	let fin = b0 & 0x80 != 0
+	let rsv = b0 & 0x70
+	if rsv != 0 {
+		return .Err("ws: non-zero RSV1/RSV2/RSV3 bits without negotiated extension")
+	}
+
+	let opcode = match Opcode.FromByte((b0 & 0x0F) as U8) {
+		.Some(op) => op
+		.None => return .Err("ws: unknown or reserved opcode")
+	}
+
+	let masked = b1 & 0x80 != 0
+	if requireMasked && !masked {
+		return .Err("ws: unmasked client frame rejected (RFC 6455 §5.1)")
+	}
+	if !requireMasked && masked {
+		return .Err("ws: masked server frame rejected (RFC 6455 §5.1)")
+	}
+
+	let len7 = b1 & 0x7F
+	if opcode.IsControl() {
+		if !fin {
+			return .Err("ws: fragmented control frame rejected (RFC 6455 §5.5)")
+		}
+		if len7 > 125 {
+			return .Err("ws: control frame payload exceeds 125 bytes (RFC 6455 §5.5)")
+		}
+	}
+
+	var headerLen: I64 = 2
+	var payloadLen: I64 = len7
+	if len7 == 126 {
+		if avail < 4 { return .Ok(.None) }
+		payloadLen = buf[offset + 2] as I64 << 8 | buf[offset + 3] as I64
+		if payloadLen < 126 {
+			return .Err("ws: non-minimal 16-bit payload length encoding")
+		}
+		headerLen = 4
+	} else if len7 == 127 {
+		if avail < 10 { return .Ok(.None) }
+		if buf[offset + 2] & 0x80 as U8 != 0 as U8 {
+			return .Err("ws: 64-bit payload length MSB must be 0")
+		}
+		var len64: U64 = 0 as U64
+		var k = 0
+		for k < 8 {
+			len64 = len64 << 8 as U64 | buf[offset + 2 + k] as U64
+			k += 1
+		}
+		payloadLen = len64 as I64
+		if payloadLen <= 65535 {
+			return .Err("ws: non-minimal 64-bit payload length encoding")
+		}
+		headerLen = 10
+	}
+
+	if maxPayloadBytes >= 0 && payloadLen > maxPayloadBytes {
+		return .Err("ws: frame payload exceeds maxPayloadBytes limit")
+	}
+
+	let maskLen = if masked { 4 } else { 0 }
+	if payloadLen > 9223372036854775000 - headerLen - maskLen {
+		return .Err("ws: frame length overflow")
+	}
+	let totalLen = headerLen + maskLen + payloadLen
+	if avail < totalLen { return .Ok(.None) }
+
+	var maskKey = Array[U8, 4].Zero()
+	if masked {
+		maskKey[0] = buf[offset + headerLen]
+		maskKey[1] = buf[offset + headerLen + 1]
+		maskKey[2] = buf[offset + headerLen + 2]
+		maskKey[3] = buf[offset + headerLen + 3]
+	}
+
+	let payloadOff = offset + headerLen + maskLen
+	// `Frame.payload` is an owning `List[U8]` in the public API, so the decoder copies (and
+	// unmasks) payload bytes into a fresh list. Keeping the copy preserves API compatibility;
+	// callers that need a zero-copy view should read from their own retained `buf`/stream state.
+	let payload = if masked { MaskSlice(buf, payloadOff, payloadLen, maskKey) } else { SliceBytes(buf, payloadOff, payloadOff + payloadLen) }
+
+	if opcode == .Close {
+		try ValidateClosePayload(payload)
+	}
+
+	let frame = Frame{
+		fin: fin
+		opcode: opcode
+		masked: masked
+		maskKey: maskKey
+		payload: payload
+	}
+	.Ok(.Some(.(frame, offset + totalLen)))
+}
+
+/// Incrementally parses a single RFC 6455 frame from `buf`:
+/// - Returns `.Ok(.None)` when `buf` contains an incomplete frame prefix and needs more bytes.
+/// - Returns `.Ok(.Some(.(frame, consumedBytes)))` when a full valid frame is decoded (with `frame.payload` unmasked).
+/// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
+pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(Frame, I64) ! String {
+	match DecodeFrameAt(buf, 0, requireMasked, maxPayloadBytes) {
+		.Ok(.None) => .Ok(.None)
+		.Ok(.Some(pair)) => .Ok(.Some(.(pair.0, pair.1)))
+		.Err(e) => .Err(e)
+	}
+}
+
+// --- RFC 6455 §5.4 Fragmentation Reassembly & Message Events ---

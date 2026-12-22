@@ -1,0 +1,471 @@
+//! Pure-Lin FIPS 180-4 SHA-1, RFC 6455 opening handshake helpers, and `ws://`/`wss://` URL parsing.
+
+import std.encoding
+import std.http
+import std.rand
+import std.strings
+
+// --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
+
+fun Sha1Rotl32(x: U64, n: U64) -> U64 {
+	let v = x & 0xFFFFFFFF as U64
+	(v << n | v >> 32 as U64 - n) & 0xFFFFFFFF as U64
+}
+
+fun Sha1PaddedByte(data: String, msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
+	if idx < msgLen { return data.ByteAt(idx) }
+	if idx == msgLen { return 0x80 as U8 }
+	if idx >= totalBytes - 8 {
+		let shift = ((totalBytes - 1 - idx) * 8) as U64
+		return (bitLen >> shift & 0xFF as U64) as U8
+	}
+	0 as U8
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of arbitrary-length `data`.
+pub fun Sha1Bytes(data: String) -> List[U8] {
+	let msgLen = data.Len()
+	let bitLen = msgLen as U64 * 8 as U64
+	let numBlocks = (msgLen + 72) / 64
+	let totalBytes = numBlocks * 64
+	let mask32 = 0xFFFFFFFF as U64
+
+	var words = Array[U64, 80].Zero()
+	var h0: U64 = 0x67452301 as U64
+	var h1: U64 = 0xEFCDAB89 as U64
+	var h2: U64 = 0x98BADCFE as U64
+	var h3: U64 = 0x10325476 as U64
+	var h4: U64 = 0xC3D2E1F0 as U64
+
+	var blk = 0
+	for blk < numBlocks {
+		let base = blk * 64
+		var t = 0
+		for t < 16 {
+			let off = base + t * 4
+			let b0 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off) as U64
+			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
+			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
+			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
+			words[t] = b0 << 24 as U64 | b1 << 16 as U64 | b2 << 8 as U64 | b3
+			t += 1
+		}
+		for t < 80 {
+			let x = words[t - 3] ^ words[t - 8] ^ words[t - 14] ^ words[t - 16]
+			words[t] = Sha1Rotl32(x, 1 as U64)
+			t += 1
+		}
+
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+
+		var i = 0
+		for i < 80 {
+			var f: U64 = 0 as U64
+			var k: U64 = 0 as U64
+			if i < 20 {
+				f = b & c | (b ^ mask32) & d
+				k = 0x5A827999 as U64
+			} else if i < 40 {
+				f = b ^ c ^ d
+				k = 0x6ED9EBA1 as U64
+			} else if i < 60 {
+				f = b & c | b & d | c & d
+				k = 0x8F1BBCDC as U64
+			} else {
+				f = b ^ c ^ d
+				k = 0xCA62C1D6 as U64
+			}
+			let next = Sha1Rotl32(a, 5 as U64) + f + e + k + words[i] & mask32
+			e = d
+			d = c
+			c = Sha1Rotl32(b, 30 as U64)
+			b = a
+			a = next
+			i += 1
+		}
+
+		h0 = h0 + a & mask32
+		h1 = h1 + b & mask32
+		h2 = h2 + c & mask32
+		h3 = h3 + d & mask32
+		h4 = h4 + e & mask32
+		blk += 1
+	}
+
+	let out: List[U8] = []
+	var hs = Array[U64, 5].Zero()
+	hs[0] = h0
+	hs[1] = h1
+	hs[2] = h2
+	hs[3] = h3
+	hs[4] = h4
+	var wi = 0
+	for wi < 5 {
+		let w = hs[wi]
+		out.Push((w >> 24 as U64 & 0xFF as U64) as U8)
+		out.Push((w >> 16 as U64 & 0xFF as U64) as U8)
+		out.Push((w >> 8 as U64 & 0xFF as U64) as U8)
+		out.Push((w & 0xFF as U64) as U8)
+		wi += 1
+	}
+	out
+}
+
+/// Computes the lowercase hexadecimal SHA-1 digest of `data`.
+pub fun Sha1Hex(data: String) -> String {
+	encoding.HexEncode(Sha1Bytes(data).AsSlice())
+}
+
+/// Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
+pub fun ComputeAcceptKey(clientKey: String) -> String ! String {
+	let key = clientKey.Trim()
+	if key.Len() != 24 {
+		return .Err("ws: Sec-WebSocket-Key must be a 24-character Base64 nonce")
+	}
+	let raw = match encoding.Base64Decode(key) {
+		.Ok(v) => v
+		.Err(_) => return .Err("ws: Sec-WebSocket-Key is not valid Base64")
+	}
+	if raw.Len() != 16 || encoding.Base64Encode(raw.AsSlice()) != key {
+		return .Err("ws: Sec-WebSocket-Key must canonically encode 16 bytes")
+	}
+	let digest = Sha1Bytes(key + WS_GUID)
+	.Ok(encoding.Base64Encode(digest.AsSlice()))
+}
+
+/// Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
+///
+/// `rng` is caller-supplied (deterministic or custom); production client handshakes should use
+/// `GenerateClientKeySecure`, which draws from the OS CSPRNG.
+pub fun GenerateClientKey(var rng: rand.Rng) -> String {
+	let hi = rng.NextU64()
+	let lo = rng.NextU64()
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 8 {
+		let shift = ((7 - i) * 8) as U64
+		sb.AppendByte((hi >> shift & 0xFF as U64) as U8)
+		i += 1
+	}
+	var j = 0
+	for j < 8 {
+		let shift = ((7 - j) * 8) as U64
+		sb.AppendByte((lo >> shift & 0xFF as U64) as U8)
+		j += 1
+	}
+	encoding.Base64Encode(sb.Build().Bytes())
+}
+
+/// Generates a cryptographically secure 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key`
+/// from the OS CSPRNG (`std.rand.RandomBytes`).
+///
+/// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+pub fun GenerateClientKeySecure() -> String ! String {
+	let raw = match rand.RandomBytes(16) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for Sec-WebSocket-Key: " + e.ToString())
+	}
+	if raw.Len() != 16 {
+		return .Err("ws: CSPRNG returned insufficient bytes for Sec-WebSocket-Key")
+	}
+	.Ok(encoding.Base64Encode(raw.AsSlice()))
+}
+
+fun StripCrLf(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b != b'\r' && b != b'\n' && b != 0 as U8 {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsReservedWsHeader(lowerName: String) -> Bool {
+	lowerName == "host" || lowerName == "upgrade" || lowerName == "connection" || lowerName == "sec-websocket-key" || lowerName == "sec-websocket-version" || lowerName == "sec-websocket-protocol"
+}
+
+/// Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
+pub fun BuildClientHandshake(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String, String]) -> String {
+	let cleanHost = StripCrLf(host.Trim())
+	let rawPath = StripCrLf(path.Trim())
+	let reqPath = if rawPath == "" {
+		"/"
+	} else if rawPath.StartsWith("/") {
+		rawPath
+	} else {
+		"/" + rawPath
+	}
+	let cleanKey = StripCrLf(key.Trim())
+	let cleanProto = StripCrLf(subprotocol.Trim())
+
+	let sb = StringBuilder.New()
+	sb.Append("GET ")
+	sb.Append(reqPath)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(cleanHost)
+	sb.Append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+	sb.Append(cleanKey)
+	sb.Append("\r\nSec-WebSocket-Version: 13\r\n")
+	if cleanProto != "" {
+		sb.Append("Sec-WebSocket-Protocol: ")
+		sb.Append(cleanProto)
+		sb.Append("\r\n")
+	}
+	var keys = extraHeaders.Keys()
+	keys.Sort()
+	var i = 0
+	for i < keys.Len() {
+		let rawK = keys[i]
+		let cleanK = StripCrLf(rawK.Trim())
+		if cleanK != "" && !IsReservedWsHeader(cleanK.ToAsciiLower()) {
+			let val = StripCrLf(extraHeaders.GetOr(rawK, "").Trim())
+			sb.Append(cleanK)
+			sb.Append(": ")
+			sb.Append(val)
+			sb.Append("\r\n")
+		}
+		i += 1
+	}
+	sb.Append("\r\n")
+	sb.Build()
+}
+
+fun HeaderHasTokenCI(headerVal: String, expectedLowerToken: String) -> Bool {
+	let parts = headerVal.Split(",")
+	var i = 0
+	for i < parts.Len() {
+		if parts[i].Trim().ToAsciiLower() == expectedLowerToken { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates an RFC 6455 §4.1 server `101 Switching Protocols` response against `expectedKey`,
+/// returning normalized lowercase response headers on success.
+pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map[String, String] ! String {
+	let expectedAccept = try ComputeAcceptKey(expectedKey)
+	let sep = rawHttpResp.IndexOf("\r\n\r\n") ?? -1
+	if sep < 0 {
+		return .Err("ws: incomplete HTTP response headers (missing CRLFCRLF)")
+	}
+	let head = rawHttpResp.Slice(0, sep)
+	let lines = head.Split("\r\n")
+	if lines.Len() == 0 { return .Err("ws: empty HTTP status line") }
+	let statusLine = lines[0].Trim()
+	if !statusLine.StartsWith("HTTP/1.1 ") {
+		return .Err("ws: expected HTTP/1.1 response status line")
+	}
+	let restStatus = statusLine.Slice(9, statusLine.Len()).TrimLeft()
+	if restStatus.Len() < 3 || restStatus.Slice(0, 3) != "101" {
+		return .Err("ws: expected HTTP 101 Switching Protocols status")
+	}
+	if restStatus.Len() > 3 && restStatus.ByteAt(3) != b' ' && restStatus.ByteAt(3) != b'\t' {
+		return .Err("ws: invalid HTTP status code in handshake response")
+	}
+
+	let headers: Map[String, String] = [:]
+	var i = 1
+	for i < lines.Len() {
+		let line = lines[i]
+		if line.Len() == 0 {
+			i += 1
+			continue
+		}
+		let colon = line.IndexOf(":") ?? -1
+		if colon <= 0 {
+			return .Err("ws: malformed HTTP header line in server handshake")
+		}
+		let name = line.Slice(0, colon).Trim().ToAsciiLower()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+		if headers.Has(name) {
+			headers.Set(name, headers.GetOr(name, "") + ", " + val)
+		} else {
+			headers.Set(name, val)
+		}
+		i += 1
+	}
+
+	let upgradeVal = headers.GetOr("upgrade", "")
+	if upgradeVal.ToAsciiLower() != "websocket" {
+		return .Err("ws: missing or invalid Upgrade: websocket header")
+	}
+	let connVal = headers.GetOr("connection", "")
+	if !HeaderHasTokenCI(connVal, "upgrade") {
+		return .Err("ws: missing Upgrade token in Connection header")
+	}
+	let acceptVal = headers.GetOr("sec-websocket-accept", "")
+	if acceptVal != expectedAccept {
+		return .Err("ws: Sec-WebSocket-Accept mismatch")
+	}
+	.Ok(headers)
+}
+
+@When(BuildTarget.HAS_NET)
+fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
+	var found = ""
+	let keys = req.headers.Keys()
+	var i = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if k.Trim().ToAsciiLower() == lowerName {
+			let v = req.headers.GetOr(k, "").Trim()
+			if found == "" {
+				found = v
+			} else if v != "" {
+				found = found + ", " + v
+			}
+		}
+		i += 1
+	}
+	found
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
+/// (optionally including `Sec-WebSocket-Protocol` when `subprotocol != ""`).
+@When(BuildTarget.HAS_NET)
+pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> String ! String {
+	if req.method != "GET" {
+		return .Err("ws: WebSocket upgrade requires HTTP GET method")
+	}
+	let upgradeVal = GetReqHeaderCI(req, "upgrade")
+	if !HeaderHasTokenCI(upgradeVal, "websocket") {
+		return .Err("ws: missing or invalid Upgrade: websocket header")
+	}
+	let connVal = GetReqHeaderCI(req, "connection")
+	if !HeaderHasTokenCI(connVal, "upgrade") {
+		return .Err("ws: missing Upgrade token in Connection header")
+	}
+	let verVal = GetReqHeaderCI(req, "sec-websocket-version")
+	if verVal != "13" {
+		return .Err("ws: unsupported Sec-WebSocket-Version (expected 13)")
+	}
+	let keyVal = GetReqHeaderCI(req, "sec-websocket-key")
+	let acceptKey = try ComputeAcceptKey(keyVal)
+
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+	sb.Append(acceptKey)
+	sb.Append("\r\n")
+	let cleanProto = StripCrLf(subprotocol.Trim())
+	if cleanProto != "" {
+		sb.Append("Sec-WebSocket-Protocol: ")
+		sb.Append(cleanProto)
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+	.Ok(sb.Build())
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
+@When(BuildTarget.HAS_NET)
+pub fun UpgradeRequest(req: http.Request) -> String ! String {
+	UpgradeRequestWithProtocol(req, "")
+}
+
+// --- RFC 6455 Wire Frame Codec ---
+
+/// Parsed WebSocket endpoint URL (`ws://` or `wss://`).
+pub struct WsUrl {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub path: String
+	pub hostHeader: String
+}
+
+/// Parses a `ws://` or `wss://` URI per RFC 6455 §3 (rejecting `#fragment` components).
+pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
+	let u = wsUrl.Trim()
+	if u.IndexOf("#") ?? -1 >= 0 {
+		return .Err("ws: fragment identifiers (#) are forbidden in WebSocket URIs (RFC 6455 §3)")
+	}
+	var scheme = ""
+	var rest = ""
+	var defaultPort: I64 = 80
+	let lower = u.ToAsciiLower()
+	if lower.StartsWith("ws://") {
+		scheme = "ws"
+		rest = u.Slice(5, u.Len())
+		defaultPort = 80
+	} else if lower.StartsWith("wss://") {
+		scheme = "wss"
+		rest = u.Slice(6, u.Len())
+		defaultPort = 443
+	} else {
+		return .Err("ws: unsupported URL scheme (expected ws:// or wss://)")
+	}
+
+	var splitIdx = rest.Len()
+	var i = 0
+	for i < rest.Len() {
+		let c = rest.ByteAt(i)
+		if c == b'/' || c == b'?' {
+			splitIdx = i
+			break
+		}
+		i += 1
+	}
+
+	let authority = rest.Slice(0, splitIdx)
+	if authority.Len() == 0 { return .Err("ws: empty host in WebSocket URL") }
+	let rawTail = if splitIdx < rest.Len() { rest.Slice(splitIdx, rest.Len()) } else { "/" }
+	let reqPath = if rawTail.StartsWith("/") { rawTail } else { "/" + rawTail }
+
+	var host = ""
+	var port: I64 = defaultPort
+	var explicitPort = false
+
+	if authority.StartsWith("[") {
+		let closeBracket = authority.IndexOf("]") ?? -1
+		if closeBracket <= 1 {
+			return .Err("ws: malformed bracketed IPv6 host in WebSocket URL")
+		}
+		host = authority.Slice(1, closeBracket)
+		if closeBracket + 1 < authority.Len() {
+			if authority.ByteAt(closeBracket + 1) != b':' {
+				return .Err("ws: invalid authority suffix after IPv6 host")
+			}
+			let portStr = authority.Slice(closeBracket + 2, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err("ws: invalid port in WebSocket URL")
+			}
+			explicitPort = true
+		}
+	} else {
+		let colon = authority.IndexOf(":") ?? -1
+		if colon >= 0 {
+			host = authority.Slice(0, colon)
+			let portStr = authority.Slice(colon + 1, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err("ws: invalid port in WebSocket URL")
+			}
+			explicitPort = true
+		} else {
+			host = authority
+		}
+	}
+
+	if host.Len() == 0 { return .Err("ws: empty host in WebSocket URL") }
+	if port <= 0 || port > 65535 { return .Err("ws: port out of range (1..65535)") }
+
+	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 { "[" + host + "]" } else { host }
+	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + I64ToString(port) } else { fmtHost }
+	.Ok(WsUrl{
+		scheme: scheme
+		host: host
+		port: port
+		path: reqPath
+		hostHeader: hostHeader
+	})
+}

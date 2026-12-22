@@ -1,0 +1,161 @@
+//! WebSocket client connection establishment (`ws://` and `wss://`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.net
+import std.time
+import tls
+
+/// Configuration for `ConnectWithOptions`.
+///
+/// All fields have backward-compatible defaults, so old-style structured literals that only set
+/// pre-TLS fields continue to compile unchanged.
+pub struct ConnectOptions {
+	/// Subprotocol offered in `Sec-WebSocket-Protocol` (`""` omits the header).
+	pub subprotocol: String = ""
+	/// Optional PEM bundle used as the trusted root CA set for `wss://` (empty uses system roots).
+	pub rootCaPem: String = ""
+	/// TLS certificate hostname to verify (empty uses the URL host).
+	pub serverName: String = ""
+	/// Disables certificate/hostname verification for `wss://` (default `false`, verification required).
+	pub insecureSkipVerify: Bool = false
+	/// Offers the X25519MLKEM768 post-quantum hybrid group for `wss://` (default `true`).
+	pub enablePostQuantum: Bool = true
+	/// Socket read timeout in milliseconds (`0` leaves the default disabled for plain `ws://`).
+	pub readTimeoutMs: I64 = 0
+	/// Socket write timeout in milliseconds (`0` leaves the default disabled for plain `ws://`).
+	pub writeTimeoutMs: I64 = 0
+}
+
+fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
+	let addrs = match net.Resolve(u.host) {
+		.Ok(a) => a
+		.Err(e) => return .Err(e.ToString())
+	}
+	if addrs.Len() == 0 { return .Err("ws: failed to resolve host: " + u.host) }
+	let connectTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 10000 }
+	let connectOpts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(connectTimeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in addrs {
+		let addr = net.SocketAddr.New(ip, u.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err("ws: connect failed for " + u.host + ":" + I64ToString(u.port) + ": " + lastErr)
+}
+
+fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsClientConfig ! String {
+	var cfg = tls.TlsClientConfig.Default()
+	cfg.serverName = if opts.serverName != "" { opts.serverName } else { host }
+	cfg.insecureSkipVerify = opts.insecureSkipVerify
+	cfg.enablePostQuantum = opts.enablePostQuantum
+	cfg.readTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
+	cfg.writeTimeoutMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 30000 }
+	if opts.rootCaPem != "" {
+		try cfg.AddRootCaPem(opts.rootCaPem)
+	}
+	.Ok(cfg)
+}
+
+@When(BuildTarget.HAS_NET)
+fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeaders: Map[String, String]) -> Conn ! String {
+	let u = try ParseWsUrl(wsUrl)
+	let key = try GenerateClientKeySecure()
+	let tcp = try DialWsHost(u, opts.readTimeoutMs)
+	var tcpAlias = tcp
+	if opts.readTimeoutMs > 0 {
+		tcpAlias.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+	}
+	if opts.writeTimeoutMs > 0 {
+		tcpAlias.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+	}
+
+	var transport = if u.scheme == "wss" {
+		let tlsCfg = try ConfigureTlsClient(opts, u.host)
+		let verifyName = if opts.serverName != "" { opts.serverName } else { u.host }
+		let tlsStream = match tls.TlsClient.Handshake(tcp, verifyName, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcpAlias.Close()
+				return .Err(e)
+			}
+		}
+		Transport.Tls(tlsStream)
+	} else if u.scheme == "ws" {
+		Transport.Plain(tcp)
+	} else {
+		tcpAlias.Close()
+		return .Err("ws: unsupported URL scheme: " + u.scheme)
+	}
+
+	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, opts.subprotocol, extraHeaders)
+	match transport.WriteAll(reqWire.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			transport.Close()
+			tcpAlias.Close()
+			return .Err(e.ToString())
+		}
+	}
+	let headPair = match ReadHttpHeadAndLeftoverTransport(var transport, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			transport.Close()
+			tcpAlias.Close()
+			return .Err(e)
+		}
+	}
+	let respHeaders = match ValidateServerHandshake(headPair.0, key) {
+		.Ok(h) => h
+		.Err(e) => {
+			transport.Close()
+			tcpAlias.Close()
+			return .Err(e)
+		}
+	}
+	.Ok(Conn{
+		stream: tcpAlias
+		isClient: true
+		readBuf: headPair.1
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: respHeaders
+		path: u.path
+		closed: false
+		closeSent: false
+		writeSem: NewConnWriteLock()
+		transport: .Some(transport)
+	})
+}
+
+/// Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
+@When(BuildTarget.HAS_NET)
+pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Conn ! String {
+	let empty: Map[String, String] = [:]
+	ConnectWithOptionsAndHeaders(wsUrl, opts, empty)
+}
+
+/// Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
+@When(BuildTarget.HAS_NET)
+pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String, String]) -> Conn ! String {
+	let opts = ConnectOptions{ subprotocol: subprotocol }
+	ConnectWithOptionsAndHeaders(wsUrl, opts, extraHeaders)
+}
+
+/// Connects to a `ws://host[:port][/path]` or `wss://host[:port][/path]` endpoint and performs the RFC 6455 opening handshake.
+@When(BuildTarget.HAS_NET)
+pub fun Connect(wsUrl: String) -> Conn ! String {
+	let empty: Map[String, String] = [:]
+	ConnectWithHeaders(wsUrl, "", empty)
+}

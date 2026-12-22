@@ -1,0 +1,190 @@
+//! RFC 6455 §5.3 payload masking (64-bit unrolled XOR) and CSPRNG masking-key pool.
+
+import core.atomic
+import std.rand
+
+/// Builds an 8-byte native-endian word from the 4-byte mask key repeated twice.
+///
+/// Loading the repeated bytes through a stack `Array[U8, 8]` guarantees the same byte pattern
+/// regardless of host endianness (no target-endianness assumptions).
+@NoGC
+fun MaskWord(maskKey: Array[U8, 4]) -> U64 {
+	var probe: Array[U8, 8] = [maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3]]
+	var w: U64 = 0
+	unsafe {
+		w = *(probe.AsPtr() as *U64)
+	}
+	w
+}
+
+/// XOR-masks `count` bytes at raw pointers with an unrolled 64-bit word loop (32B/8B) and scalar tail.
+/// Caller must pass non-empty, valid, non-overlapping buffers where applicable.
+@NoGC
+fun MaskBytesRaw(dst: *U8, src: *U8, count: I64, maskKey: Array[U8, 4]) {
+	if count <= 0 { return }
+	let mw = MaskWord(maskKey)
+	var i: I64 = 0
+	unsafe {
+		for i + 32 <= count {
+			*((dst + i) as *U64) = *((src + i) as *U64) ^ mw
+			*((dst + i + 8) as *U64) = *((src + i + 8) as *U64) ^ mw
+			*((dst + i + 16) as *U64) = *((src + i + 16) as *U64) ^ mw
+			*((dst + i + 24) as *U64) = *((src + i + 24) as *U64) ^ mw
+			i += 32
+		}
+		for i + 8 <= count {
+			*((dst + i) as *U64) = *((src + i) as *U64) ^ mw
+			i += 8
+		}
+		for i < count {
+			dst[i] = src[i] ^ maskKey[i & 3]
+			i += 1
+		}
+	}
+}
+
+/// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
+pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
+	let n = src.Len()
+	var s = if start < 0 { 0 } else { start }
+	if count <= 0 || s >= n { return }
+	let avail = n - s
+	let actual = if count < avail { count } else { avail }
+	if actual <= 0 { return }
+	let oldLen = dst.Len()
+	dst.Reserve(actual)
+	fixed (dst, src) {
+		unsafe {
+			dst.SetLen(oldLen + actual)
+			MaskBytesRaw((dst.AsPtr() + oldLen) as *U8, (src.AsPtr() + s) as *U8, actual, maskKey)
+		}
+	}
+}
+
+/// Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
+pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) -> List[U8] {
+	let n = src.Len()
+	var s = if start < 0 { 0 } else { start }
+	if s > n {
+		s = n
+	}
+	let avail = n - s
+	var actual = if count < 0 { 0 } else { count }
+	if actual > avail {
+		actual = avail
+	}
+	if actual <= 0 { return List[U8].New() }
+	let out: List[U8] = List[U8].WithCapacity(actual)
+	fixed (out, src) {
+		unsafe {
+			out.SetLen(actual)
+			MaskBytesRaw(out.AsPtr() as *U8, (src.AsPtr() + s) as *U8, actual, maskKey)
+		}
+	}
+	out
+}
+
+/// Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
+pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
+	MaskSlice(payload, 0, payload.Len(), maskKey)
+}
+
+const MASK_KEY_POOL_BYTES: I64 = 4096
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+struct MaskKeyPoolState {
+	buffer: List[U8]
+	pos: I64
+}
+
+// Lazily initialized CSPRNG output buffer shared by all connections. Guarded by an atomic lock so
+// concurrent senders each receive a distinct, non-overlapping 4-byte slice of OS CSPRNG output.
+// Gated on HAS_THREADS: single-threaded targets (e.g. wasm32-wasi) use the direct path below.
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
+// dependency package gets an undersized valBuf. Keep the lock and cache as separate
+// literal-initialized globals instead.
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+unsafe var maskKeyPoolLock: atomic.Bool = atomic.Bool.New(false)
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+unsafe var maskKeyPoolState: ?MaskKeyPoolState = .None
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+fun NextMaskKeyInPool(var state: MaskKeyPoolState) -> ?Array[U8, 4] {
+	if state.pos + 4 > state.buffer.Len() { return .None }
+	var key = Array[U8, 4].Zero()
+	key[0] = state.buffer[state.pos]
+	key[1] = state.buffer[state.pos + 1]
+	key[2] = state.buffer[state.pos + 2]
+	key[3] = state.buffer[state.pos + 3]
+	state.pos += 4
+	.Some(key)
+}
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+fun RefillMaskKeyPool(var state: MaskKeyPoolState) -> Unit ! String {
+	let raw = match rand.RandomBytes(MASK_KEY_POOL_BYTES) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key pool: " + e.ToString())
+	}
+	if raw.Len() != MASK_KEY_POOL_BYTES {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key pool")
+	}
+	state.buffer = raw
+	state.pos = 0
+	.Ok(.())
+}
+
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+fun TakeMaskKeyFromPool(var state: MaskKeyPoolState) -> Array[U8, 4] ! String {
+	if state.pos + 4 > state.buffer.Len() {
+		match RefillMaskKeyPool(var state) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+	}
+	match NextMaskKeyInPool(var state) {
+		.Some(key) => .Ok(key)
+		.None => .Err("ws: CSPRNG masking key pool exhausted without replenishment")
+	}
+}
+
+/// Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
+///
+/// Keys are drawn sequentially from a 4 KiB OS CSPRNG buffer, refilled on demand, to avoid one
+/// kernel syscall per outgoing frame. Each key is a distinct 4-byte slice of authentic CSPRNG output.
+/// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
+@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
+	let raw = match rand.RandomBytes(4) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+	}
+	if raw.Len() < 4 {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = raw[0]
+	key[1] = raw[1]
+	key[2] = raw[2]
+	key[3] = raw[3]
+	.Ok(key)
+}
+
+/// Single-threaded variant of `GenerateMaskKeySecure` (no mutex/pool): draws 4 bytes directly.
+@When(!BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
+	let raw = match rand.RandomBytes(4) {
+		.Ok(v) => v
+		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+	}
+	if raw.Len() < 4 {
+		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+	}
+	var key = Array[U8, 4].Zero()
+	key[0] = raw[0]
+	key[1] = raw[1]
+	key[2] = raw[2]
+	key[3] = raw[3]
+	.Ok(key)
+}

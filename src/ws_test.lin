@@ -5,6 +5,7 @@ import std.net
 import std.rand
 import std.testing
 import std.time
+import tls
 
 @Test
 fun TestSha1FipsVectors(t: ^testing.Test) {
@@ -2368,4 +2369,338 @@ fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
 	t.Equal(sendRes, "ok")
 	client.Shutdown()
 	server.Shutdown()
+}
+
+fun MaskScalarRefForTest(src: List[U8], start: I64, count: I64, key: Array[U8, 4]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(src[start + i] ^ key[i & 3])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestMaskXorUnrolledMatchesScalarAllLengthsAndOffsets(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 3, 7, 8, 9, 15, 16, 31, 32, 33, 1024, 65536]
+	let offsets: List[I64] = [1, 3, 5, 7]
+	var key = Array[U8, 4].Zero()
+	key[0] = 0x37 as U8
+	key[1] = 0xFA as U8
+	key[2] = 0x21 as U8
+	key[3] = 0x3D as U8
+
+	// Empty slice guards must never touch AsPtr/backing storage or append bytes.
+	let empty: List[U8] = []
+	let dstEmpty: List[U8] = [9 as U8, 8 as U8]
+	MaskInto(dstEmpty, empty, 0, 64, key)
+	t.Equal(dstEmpty.Len(), 2)
+	t.Equal(dstEmpty[0], 9 as U8)
+	t.Equal(MaskSlice(empty, 0, 64, key).Len(), 0)
+	t.Equal(ApplyMask(empty, key).Len(), 0)
+	let srcTiny: List[U8] = [5 as U8]
+	MaskInto(dstEmpty, srcTiny, 0, 0, key)
+	t.Equal(dstEmpty.Len(), 2)
+	MaskInto(dstEmpty, srcTiny, 1, 10, key)
+	t.Equal(dstEmpty.Len(), 2)
+	t.Equal(MaskSlice(srcTiny, 0, 0, key).Len(), 0)
+
+	var li = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		var oi = 0
+		for oi < offsets.Len() {
+			let srcOff = offsets[oi]
+			let dstOff = offsets[(oi + 1) % offsets.Len()]
+			// Build source with a non-aligned prefix so `start` produces unaligned pointers.
+			let totalSrc = srcOff + n + 3
+			let src: List[U8] = List[U8].WithCapacity(totalSrc)
+			var si: I64 = 0
+			for si < totalSrc {
+				src.Push((si * 37 + 11 & 0xFF) as U8)
+				si += 1
+			}
+			let expected = MaskScalarRefForTest(src, srcOff, n, key)
+
+			// MaskSlice exact match and length.
+			let masked = MaskSlice(src, srcOff, n, key)
+			t.Equal(masked.Len(), n)
+			t.Assert(BytesEqualForTest(masked, expected), "MaskSlice mismatch at len=" + I64ToString(n) + " off=" + I64ToString(srcOff))
+
+			// MaskInto into non-aligned destination tail preserves existing prefix.
+			let dst: List[U8] = List[U8].WithCapacity(dstOff + n)
+			var pi: I64 = 0
+			for pi < dstOff {
+				dst.Push((0xA0 + pi) as U8)
+				pi += 1
+			}
+			MaskInto(dst, src, srcOff, n, key)
+			t.Equal(dst.Len(), dstOff + n)
+			var di: I64 = 0
+			for di < dstOff {
+				t.Equal(dst[di], (0xA0 + di) as U8)
+				di += 1
+			}
+			let appended = SliceBytes(dst, dstOff, dst.Len())
+			t.Assert(BytesEqualForTest(appended, expected), "MaskInto mismatch at len=" + I64ToString(n) + " srcOff=" + I64ToString(srcOff) + " dstOff=" + I64ToString(dstOff))
+
+			// ApplyMask symmetry over the full masked slice restores the original input bytes.
+			let restored = ApplyMask(masked, key)
+			let srcSlice = SliceBytes(src, srcOff, srcOff + n)
+			t.Assert(BytesEqualForTest(restored, srcSlice), "ApplyMask must flip masked bytes back to input")
+			oi += 1
+		}
+		li += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 loopback listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		var tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		var conn = match AcceptStream(tcp) {
+			.Ok(c) => c
+			.Err(e) => {
+				tcp.Close()
+				return "upgrade err: " + e
+			}
+		}
+		conn.SetReadTimeoutMs(5000)
+		let res = match conn.ReadEvent() {
+			.Ok(.Text(msg)) => {
+				if msg != "ping6" {
+					conn.Shutdown()
+					return "unexpected msg: " + msg
+				}
+				match conn.SendText("v6:" + msg) {
+					.Ok(_) => "ok"
+					.Err(e) => "send err: " + e
+				}
+			}
+			.Ok(_) => "unexpected event"
+			.Err(e) => "read err: " + e
+		}
+		conn.Shutdown()
+		res
+	}
+	var client = match Connect("ws://[::1]:" + I64ToString(port) + "/v6test") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 ws Connect failed: " + e)
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	client.SetReadTimeoutMs(5000)
+	match client.SendText("ping6") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SendText failed: " + e)
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "v6:ping6")
+		.Ok(_) => t.Fail("expected Text event over IPv6 loopback")
+		.Err(e) => t.Fail("IPv6 ReadEvent failed: " + e)
+	}
+	t.Equal(serverTask.Join(), "ok")
+	client.Shutdown()
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("loopback listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		var conn = match AcceptStreamTls(tcp, srvCfg) {
+			.Ok(c) => c
+			.Err(e) => return "tls upgrade err: " + e
+		}
+		conn.SetReadTimeoutMs(10000)
+		let res = match conn.ReadEvent() {
+			.Ok(.Text(msg)) => {
+				match conn.SendText("wss:" + msg) {
+					.Ok(_) => "ok"
+					.Err(e) => "send err: " + e
+				}
+			}
+			.Ok(_) => "unexpected event"
+			.Err(e) => "read err: " + e
+		}
+		conn.Shutdown()
+		res
+	}
+	let opts = ConnectOptions{ serverName: "localhost"; rootCaPem: certPem }
+	var client = match ConnectWithOptions("wss://127.0.0.1:" + I64ToString(port) + "/secure", opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("wss ConnectWithOptions failed: " + e)
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	client.SetReadTimeoutMs(10000)
+	match client.SendText("secure") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("wss SendText failed: " + e)
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "wss:secure")
+		.Ok(_) => t.Fail("expected Text event over wss loopback")
+		.Err(e) => t.Fail("wss ReadEvent failed: " + e)
+	}
+	t.Assert(!client.IsClosed(), "wss connection should stay open before shutdown")
+	t.Equal(serverTask.Join(), "ok")
+	client.Shutdown()
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts: ConnectOptions, label: String) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(label + " listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		match AcceptStreamTls(tcp, srvCfg) {
+			.Ok(c) => {
+				var cc = c
+				cc.Shutdown()
+				false
+			}
+			.Err(_) => true
+		}
+	}
+	match ConnectWithOptions("wss://127.0.0.1:" + I64ToString(port) + "/reject", opts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Shutdown()
+			t.Fail(label + " must reject but connected")
+		}
+		.Err(e) => {
+			t.Assert(e.Len() > 0, label + " must return a TLS error, got empty message")
+			t.Assert(e.Contains("tls:") || e.Contains("cert") || e.Contains("host") || e.Contains("name") || e.Contains("verify") || e.Contains("SAN") || e.Contains("unknown"), label + " expected certificate/hostname error, got: " + e)
+		}
+	}
+	t.Assert(serverTask.Join(), label + " server must observe failed TLS handshake (no plaintext downgrade)")
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackWssRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	// Untrusted self-signed cert: system roots (empty rootCaPem) must reject.
+	let badCertOpts = ConnectOptions{}
+	TestWssRejectsWithConfig(t, srvCfg, badCertOpts, "bad-cert")
+
+	// Trusted root but hostname mismatch must reject.
+	let badNameOpts = ConnectOptions{ serverName: "wrong.example"; rootCaPem: certPem }
+	TestWssRejectsWithConfig(t, srvCfg, badNameOpts, "hostname-mismatch")
+}
+
+@Test
+fun TestLegacyConnectOptionsLiteralDefaults(t: ^testing.Test) {
+	// Pre-TLS structured literal that omits all new fields must compile with defaults filled.
+	let opts = ConnectOptions{ subprotocol: "chat.v1" }
+	t.Equal(opts.subprotocol, "chat.v1")
+	t.Equal(opts.rootCaPem, "")
+	t.Equal(opts.serverName, "")
+	t.Equal(opts.insecureSkipVerify, false)
+	t.Equal(opts.enablePostQuantum, true)
+	t.Equal(opts.readTimeoutMs, 0)
+	t.Equal(opts.writeTimeoutMs, 0)
+	// Existing WsUrl literal fields remain unchanged.
+	let u = WsUrl{
+		scheme: "ws"
+		host: "127.0.0.1"
+		port: 8080
+		path: "/"
+		hostHeader: "127.0.0.1:8080"
+	}
+	t.Equal(u.scheme, "ws")
+}
+
+@Bench
+fun BenchWsMaskSlice1KB(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let key = BenchMakeMaskKey()
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		let out = MaskSlice(payload, 0, payload.Len(), key)
+		b.Keep(out.Len())
+	})
+}
+
+@Bench
+fun BenchWsMaskSlice64KB(b: ^testing.Bench) {
+	let payload = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		let out = MaskSlice(payload, 0, payload.Len(), key)
+		b.Keep(out.Len())
+	})
+}
+
+@Bench
+fun BenchWsMaskInto64KB(b: ^testing.Bench) {
+	let payload = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	let dst: List[U8] = List[U8].WithCapacity(payload.Len())
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		dst.Clear()
+		MaskInto(dst, payload, 0, payload.Len(), key)
+		b.Keep(dst.Len())
+	})
 }

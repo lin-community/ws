@@ -1,0 +1,241 @@
+//! Unified `Plain | Tls` WebSocket transport over `std.net.TcpStream` and `tls.TlsStream`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import tls
+
+/// Underlying byte transport for a WebSocket connection.
+pub enum Transport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+def Transport {
+	/// Reads up to `max` bytes, appending plain TCP data directly into `buf` (zero-copy receive path).
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let res = tcp.Read(buf, max)
+				*self = .Plain(tcp)
+				res
+			}
+			.Tls(s0) => {
+				var s = s0
+				let chunk = match s.Read(max) {
+					.Ok(c) => c
+					.Err(msg) => {
+						*self = .Tls(s)
+						return .Err(io.IoError.New(.Other, msg))
+					}
+				}
+				let got = chunk.Len()
+				if got > 0 {
+					buf.AppendSlice(chunk.AsSlice())
+				}
+				*self = .Tls(s)
+				.Ok(got)
+			}
+		}
+	}
+
+	/// Writes all bytes in zero-copy `Slice[U8]` form (plain TCP loops `Write` without allocation).
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				var off: I64 = 0
+				let total = data.Len()
+				for off < total {
+					let chunk = data[off..total]
+					let sent = match tcp.Write(chunk) {
+						.Ok(n) => n
+						.Err(e) => {
+							*self = .Plain(tcp)
+							return .Err(e)
+						}
+					}
+					if sent <= 0 {
+						*self = .Plain(tcp)
+						return .Err(io.IoError.New(.WriteZero, "ws: socket closed during write"))
+					}
+					off += sent
+				}
+				*self = .Plain(tcp)
+				.Ok(.())
+			}
+			.Tls(s0) => {
+				var s = s0
+				let tmp = List[U8].WithCapacity(data.Len())
+				tmp.AppendSlice(data)
+				let res: Unit ! io.IoError = match s.WriteAll(tmp) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+				*self = .Tls(s)
+				res
+			}
+		}
+	}
+
+	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers (no copy on plain or TLS).
+	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let res = io.WriteAll[net.TcpStream](var tcp, data.AsSlice())
+				*self = .Plain(tcp)
+				res
+			}
+			.Tls(s0) => {
+				var s = s0
+				let res: Unit ! io.IoError = match s.WriteAll(data) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+				*self = .Tls(s)
+				res
+			}
+		}
+	}
+
+	/// Zero-copy `io.WriteAll` send path for `String` wire frames.
+	pub fun WriteString(var self, text: String) -> Unit ! io.IoError {
+		if text.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let res = io.WriteAll[net.TcpStream](var tcp, text.Bytes())
+				*self = .Plain(tcp)
+				res
+			}
+			.Tls(s0) => {
+				var s = s0
+				let tmp = StringToBytes(text)
+				let res: Unit ! io.IoError = match s.WriteAll(tmp) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+				*self = .Tls(s)
+				res
+			}
+		}
+	}
+
+	/// Sets both receive and send socket timeouts in milliseconds (`0` disables) on plain transports.
+	/// TLS timeout values are applied from `ConnectOptions` at handshake; `Conn` also mutates the shared
+	/// underlying TCP socket alias so later `SetReadTimeoutMs`/`SetWriteTimeoutMs` calls take effect.
+	pub fun SetTimeoutMs(var self, ms: I64) {
+		let d = if ms > 0 { time.Duration.FromMillis(ms) } else { time.Duration.Zero() }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.SetReadTimeout(d)
+				tcp.SetWriteTimeout(d)
+				*self = .Plain(tcp)
+			}
+			.Tls(s0) => {
+				*self = .Tls(s0)
+			}
+		}
+	}
+
+	/// Closes the underlying transport (idempotent for both plain TCP and TLS close_notify).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.Close()
+				*self = .Plain(tcp)
+			}
+			.Tls(s0) => {
+				var s = s0
+				s.Close()
+				*self = .Tls(s)
+			}
+		}
+	}
+
+	/// Returns `true` when this transport is TLS-backed.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			.Plain(_) => false
+		}
+	}
+}
+
+/// Sends all bytes of a `String` over a plain `TcpStream` using `io.WriteAll`.
+@When(BuildTarget.HAS_NET)
+fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
+	if data.Len() == 0 { return .Ok(.()) }
+	var tcp = stream
+	match io.WriteAll[net.TcpStream](var tcp, data.Bytes()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+/// Sends all bytes of a `List[U8]` over a plain `TcpStream` using zero-copy `io.WriteAll`.
+@When(BuildTarget.HAS_NET)
+fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! String {
+	if data.Len() == 0 { return .Ok(.()) }
+	var tcp = stream
+	match io.WriteAll[net.TcpStream](var tcp, data.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun FindCrlfCrlfAt(buf: List[U8], fromPos: I64) -> I64 {
+	let n = buf.Len()
+	var i = if fromPos < 0 { 0 } else { fromPos }
+	let limit = n - 4
+	for i <= limit {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Reads the HTTP handshake head over any `Transport`, returning `(head, leftover)` bytes.
+@When(BuildTarget.HAS_NET)
+fun ReadHttpHeadAndLeftoverTransport(var t: Transport, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+	let buf: List[U8] = []
+	var scanPos: I64 = 0
+	for buf.Len() <= maxHeaderBytes {
+		let n = match t.ReadInto(buf, HANDSHAKE_CHUNK_BYTES) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.ToString())
+		}
+		if n == 0 {
+			return .Err("ws: connection closed before HTTP handshake completed")
+		}
+		let sep = FindCrlfCrlfAt(buf, scanPos)
+		if sep >= 0 {
+			if sep + 4 > maxHeaderBytes {
+				return .Err("ws: HTTP handshake headers exceed size limit")
+			}
+			let headBlock = BytesToStringRange(buf, 0, sep + 4)
+			let tail = SliceBytes(buf, sep + 4, buf.Len())
+			return .Ok(.(headBlock, tail))
+		}
+		scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
+	}
+	.Err("ws: HTTP handshake headers exceed size limit")
+}
+
+/// Reads the HTTP handshake head from a plain `TcpStream`, returning `(head, leftover)` bytes.
+@When(BuildTarget.HAS_NET)
+fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+	var t = Transport.Plain(stream)
+	ReadHttpHeadAndLeftoverTransport(var t, maxHeaderBytes)
+}
