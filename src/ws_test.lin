@@ -1032,53 +1032,7 @@ fun TestCloseCodeTopLevelAliases(t: ^testing.Test) {
 
 @Test
 @When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
-fun TestMaskKeyPoolSliceConsumptionAndRefill(t: ^testing.Test) {
-	var state = MaskKeyPoolState{ buffer: List[U8].New(); pos: 0 }
-	match NextMaskKeyInPool(var state) {
-		.None => {}
-		.Some(_) => t.Fail("empty mask key pool must not yield a key")
-	}
-
-	let buf: List[U8] = []
-	var i = 0
-	for i < MASK_KEY_POOL_BYTES {
-		buf.Push((i * 37 + 11 & 255) as U8)
-		i += 1
-	}
-	state.buffer = buf
-	state.pos = 0
-
-	var mismatch = false
-	var count = 0
-	for count < 1024 {
-		match NextMaskKeyInPool(var state) {
-			.Some(key) => {
-				let base = count * 4
-				if key[0] != buf[base] || key[1] != buf[base + 1] || key[2] != buf[base + 2] || key[3] != buf[base + 3] {
-					mismatch = true
-				}
-			}
-			.None => {
-				t.Fail("unexpected pool exhaustion at key " + I64ToString(count))
-				break
-			}
-		}
-		count += 1
-	}
-	t.Assert(!mismatch, "pool keys must be exact non-overlapping 4-byte slices in order")
-	match NextMaskKeyInPool(var state) {
-		.None => {}
-		.Some(_) => t.Fail("exhausted pool must not yield another key")
-	}
-
-	// Fewer than 4 remaining bytes cannot produce a key.
-	state.pos = MASK_KEY_POOL_BYTES - 3
-	match NextMaskKeyInPool(var state) {
-		.None => {}
-		.Some(_) => t.Fail("partial tail shorter than 4 bytes must not yield a key")
-	}
-
-	// Public generator transparently refills across multiple 4 KiB buffers and keeps producing keys.
+fun TestGenerateMaskKeySecureRepeatedDraws(t: ^testing.Test) {
 	let first = match GenerateMaskKeySecure() {
 		.Ok(v) => v
 		.Err(e) => {
@@ -1096,13 +1050,13 @@ fun TestMaskKeyPoolSliceConsumptionAndRefill(t: ^testing.Test) {
 				}
 			}
 			.Err(e) => {
-				t.Fail("GenerateMaskKeySecure failed after pool refill: " + e)
+				t.Fail("GenerateMaskKeySecure failed on repeated draw: " + e)
 				break
 			}
 		}
 		calls += 1
 	}
-	t.Assert(sawDifferent, "refilled mask key pool must produce distinct keys")
+	t.Assert(sawDifferent, "repeated CSPRNG draws must produce distinct keys")
 }
 
 @When(BuildTarget.HAS_NET)
