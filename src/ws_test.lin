@@ -28,7 +28,7 @@ fun TestRfc6455AcceptKeyAndClientKeyGeneration(t: ^testing.Test) {
 	let accept = match ComputeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -38,7 +38,7 @@ fun TestRfc6455AcceptKeyAndClientKeyGeneration(t: ^testing.Test) {
 	let trimmed = match ComputeAcceptKey("  dGhlIHNhbXBsZSBub25jZQ== \t") {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -56,7 +56,7 @@ fun TestRfc6455AcceptKeyAndClientKeyGeneration(t: ^testing.Test) {
 	}
 
 	// Deterministic client key generation
-	var rng = rand.Rng.Seed(42 as U64)
+	var rng = rand.Rng.FromSeed(42 as U64)
 	let k1 = GenerateClientKey(var rng)
 	let k2 = GenerateClientKey(var rng)
 	t.Equal(k1.Len(), 24)
@@ -138,7 +138,7 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 	let parsedReq = match http.ParseRequest(rawReq) {
 		.Ok(r) => r
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			http.Request{
 				method: ""
 				path: ""
@@ -154,7 +154,7 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 	let rawResp = match UpgradeRequestWithProtocol(parsedReq, "chat.v1") {
 		.Ok(resp) => resp
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -164,7 +164,7 @@ fun TestClientAndServerHandshakeNegotiation(t: ^testing.Test) {
 	let respHeaders = match ValidateServerHandshake(rawResp, key) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			let empty: Map[String, String] = [:]
 			empty
 		}
@@ -289,7 +289,7 @@ fun TestRfc6455Section57MaskedHelloVector(t: ^testing.Test) {
 	let encoded = match EncodeFrame(frame) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
@@ -307,7 +307,7 @@ fun TestRfc6455Section57MaskedHelloVector(t: ^testing.Test) {
 	let decodedOpt: ?struct(Frame, I64) = match DecodeFrame(expected, true, 1024) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			Option[struct(Frame, I64)].None
 		}
 	}
@@ -354,7 +354,7 @@ fun TestPayloadLengths7Bit16BitAnd64Bit(t: ^testing.Test) {
 		let srvWire = match EncodeFrame(srvFrame) {
 			.Ok(w) => w
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				let empty: List[U8] = []
 				empty
 			}
@@ -391,7 +391,7 @@ fun TestPayloadLengths7Bit16BitAnd64Bit(t: ^testing.Test) {
 		let cliWire = match EncodeFrame(cliFrame) {
 			.Ok(w) => w
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				let empty: List[U8] = []
 				empty
 			}
@@ -423,7 +423,7 @@ fun TestIncrementalPartialBufferAndConcatenatedDecode(t: ^testing.Test) {
 	let f3 = match Frame.Close(CloseCode.NORMAL_CLOSURE, "ok") {
 		.Ok(f) => f
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			Frame.EmptyClose()
 		}
 	}
@@ -603,7 +603,7 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 	let cleanClose = match Frame.Close(CloseCode.GOING_AWAY, "shutting down") {
 		.Ok(f) => f
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			Frame.EmptyClose()
 		}
 	}
@@ -788,7 +788,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 	let u1 = match ParseWsUrl("ws://example.com/socket") {
 		.Ok(u) => u
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			WsUrl{
 				scheme: ""
 				host: ""
@@ -807,7 +807,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 	let u2 = match ParseWsUrl("wss://api.example.com:8443?token=xyz") {
 		.Ok(u) => u
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			WsUrl{
 				scheme: ""
 				host: ""
@@ -827,7 +827,7 @@ fun TestParseWsUrl(t: ^testing.Test) {
 	let u3 = match ParseWsUrl("ws://[::1]:9001/chat") {
 		.Ok(u) => u
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			WsUrl{
 				scheme: ""
 				host: ""
@@ -929,7 +929,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 	let partsHeader = match EncodeFrameHeader(bigFrame) {
 		.Ok(h) => h
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			List[U8].New()
 		}
 	}
@@ -937,7 +937,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 	let fullWire = match EncodeFrame(bigFrame) {
 		.Ok(w) => w
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			List[U8].New()
 		}
 	}
@@ -1106,19 +1106,19 @@ fun TestMaskKeyPoolSliceConsumptionAndRefill(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 fun NewTestConnWithClosedStream(t: ^testing.Test, isClient: Bool, readBuf: List[U8]) -> ?Conn {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("loopback listener failed: " + e)
+			t.Fail("loopback listener failed: " + e.ToString())
 			return .None
 		}
 	}
 	let port = listener.Port()
-	var stream = match net.TcpStream.Connect("127.0.0.1", port) {
+	var stream = match net.TcpStream.Connect(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: port as U16 }) {
 		.Ok(s) => s
 		.Err(e) => {
 			listener.Close()
-			t.Fail("loopback connect failed: " + e)
+			t.Fail("loopback connect failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -1234,7 +1234,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 				let expected = match EncodeFrame(f) {
 					.Ok(b) => b
 					.Err(e) => {
-						t.Fail(e)
+						t.Fail(e.ToString())
 						let empty: List[U8] = []
 						empty
 					}
@@ -1242,7 +1242,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 				let actual = match EncodeFrameWire(f) {
 					.Ok(w) => StringToBytes(w)
 					.Err(e) => {
-						t.Fail(e)
+						t.Fail(e.ToString())
 						let empty: List[U8] = []
 						empty
 					}
@@ -1265,7 +1265,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 	let close125Payload = match BuildClosePayload(1000, "a".Repeat(123)) {
 		.Ok(p) => p
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
@@ -1278,7 +1278,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 		let expected = match EncodeFrame(f) {
 			.Ok(b) => b
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				let empty: List[U8] = []
 				empty
 			}
@@ -1286,7 +1286,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 		let actual = match EncodeFrameWire(f) {
 			.Ok(w) => StringToBytes(w)
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				let empty: List[U8] = []
 				empty
 			}
@@ -1330,19 +1330,19 @@ fun TestEncodeFrameWireRejectsInvalidControl(t: ^testing.Test) {
 
 @When(BuildTarget.HAS_NET)
 fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("loopback listener failed: " + e)
+			t.Fail("loopback listener failed: " + e.ToString())
 			return .None
 		}
 	}
 	let port = listener.Port()
-	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+	var clientStream = match net.TcpStream.Connect(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: port as U16 }) {
 		.Ok(s) => s
 		.Err(e) => {
 			listener.Close()
-			t.Fail("loopback connect failed: " + e)
+			t.Fail("loopback connect failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -1359,7 +1359,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		.Err(e) => {
 			clientStream.Close()
 			listener.Close()
-			t.Fail("loopback accept failed: " + e)
+			t.Fail("loopback accept failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -1466,7 +1466,7 @@ fun TestReadEventFragmentedBinaryOwned(t: ^testing.Test) {
 		let encoded = match EncodeFrame(frames[fi]) {
 			.Ok(w) => w
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				List[U8].New()
 			}
 		}
@@ -1489,7 +1489,7 @@ fun TestReadEventFragmentedBinaryOwned(t: ^testing.Test) {
 			List[U8].New()
 		}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			List[U8].New()
 		}
 	}
@@ -1501,7 +1501,7 @@ fun TestReadEventFragmentedBinaryOwned(t: ^testing.Test) {
 			List[U8].New()
 		}
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			List[U8].New()
 		}
 	}
@@ -1893,10 +1893,10 @@ fun BenchWsEncodeFrameWire1KBMasked(b: ^testing.Bench) {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 @Test
 fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("loopback listener failed: " + e)
+			t.Fail("loopback listener failed: " + e.ToString())
 			return
 		}
 	}
@@ -1905,7 +1905,7 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 		let stream = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				return "accept err: " + e
+				return "accept err: " + e.ToString()
 			}
 		}
 		let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
@@ -1917,7 +1917,7 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 		let req = match http.ParseRequest(headPair.0) {
 			.Ok(r) => r
 			.Err(e) => {
-				return "parse err: " + e
+				return "parse err: " + e.ToString()
 			}
 		}
 		var conn = match AcceptUpgrade(stream, req, headPair.1) {
@@ -1975,19 +1975,19 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("loopback listener failed: " + e)
+			t.Fail("loopback listener failed: " + e.ToString())
 			return
 		}
 	}
 	let port = listener.Port()
-	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+	var clientStream = match net.TcpStream.Connect(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: port as U16 }) {
 		.Ok(s) => s
 		.Err(e) => {
 			listener.Close()
-			t.Fail("loopback connect failed: " + e)
+			t.Fail("loopback connect failed: " + e.ToString())
 			return
 		}
 	}
@@ -1996,7 +1996,7 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 		.Err(e) => {
 			clientStream.Close()
 			listener.Close()
-			t.Fail("loopback accept failed: " + e)
+			t.Fail("loopback accept failed: " + e.ToString())
 			return
 		}
 	}
@@ -2012,7 +2012,7 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 	let frameWire = match EncodeFrame(earlyFrame) {
 		.Ok(w) => BytesToString(w)
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			""
 		}
 	}
@@ -2033,7 +2033,7 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 		.Ok(r) => r
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("ParseRequest failed: " + e)
+			t.Fail("ParseRequest failed: " + e.ToString())
 			return
 		}
 	}
@@ -2070,19 +2070,19 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("loopback listener failed: " + e)
+			t.Fail("loopback listener failed: " + e.ToString())
 			return
 		}
 	}
 	let port = listener.Port()
-	var clientStream = match net.TcpStream.Connect("127.0.0.1", port) {
+	var clientStream = match net.TcpStream.Connect(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: port as U16 }) {
 		.Ok(s) => s
 		.Err(e) => {
 			listener.Close()
-			t.Fail("loopback connect failed: " + e)
+			t.Fail("loopback connect failed: " + e.ToString())
 			return
 		}
 	}
@@ -2091,7 +2091,7 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 		.Err(e) => {
 			clientStream.Close()
 			listener.Close()
-			t.Fail("loopback accept failed: " + e)
+			t.Fail("loopback accept failed: " + e.ToString())
 			return
 		}
 	}
@@ -2113,7 +2113,7 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 		.Ok(r) => r
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("ParseRequest failed: " + e)
+			t.Fail("ParseRequest failed: " + e.ToString())
 			return
 		}
 	}
@@ -2168,14 +2168,14 @@ fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
 			let encoded = match EncodeFrame(f) {
 				.Ok(b) => b
 				.Err(e) => {
-					t.Fail(e)
+					t.Fail(e.ToString())
 					List[U8].New()
 				}
 			}
 			let wire = match EncodeFrameWire(f) {
 				.Ok(w) => w
 				.Err(e) => {
-					t.Fail(e)
+					t.Fail(e.ToString())
 					""
 				}
 			}
@@ -2196,7 +2196,7 @@ fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
 					Frame.New(true, .Binary, List[U8].New())
 				}
 				.Err(e) => {
-					t.Fail(e)
+					t.Fail(e.ToString())
 					Frame.New(true, .Binary, List[U8].New())
 				}
 			}
@@ -2281,7 +2281,7 @@ fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
 		let enc = match EncodeFrame(frames[fi]) {
 			.Ok(b) => b
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.ToString())
 				List[U8].New()
 			}
 		}

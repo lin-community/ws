@@ -6,6 +6,7 @@ import std.http
 import std.net
 import std.rand
 import std.strings
+import std.time
 
 /// RFC 6455 §4.2.2 globally unique identifier concatenated with `Sec-WebSocket-Key`.
 pub const WS_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -480,7 +481,7 @@ pub fun Sha1Bytes(data: String) -> List[U8] {
 
 /// Computes the lowercase hexadecimal SHA-1 digest of `data`.
 pub fun Sha1Hex(data: String) -> String {
-	encoding.HexEncode(BytesToString(Sha1Bytes(data)))
+	encoding.HexEncode(Sha1Bytes(data).AsSlice())
 }
 
 /// Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
@@ -493,11 +494,11 @@ pub fun ComputeAcceptKey(clientKey: String) -> String ! String {
 		.Ok(v) => v
 		.Err(_) => return .Err("ws: Sec-WebSocket-Key is not valid Base64")
 	}
-	if raw.Len() != 16 || encoding.Base64Encode(raw) != key {
+	if raw.Len() != 16 || encoding.Base64Encode(raw.AsSlice()) != key {
 		return .Err("ws: Sec-WebSocket-Key must canonically encode 16 bytes")
 	}
 	let digest = Sha1Bytes(key + WS_GUID)
-	.Ok(encoding.Base64Encode(BytesToString(digest)))
+	.Ok(encoding.Base64Encode(digest.AsSlice()))
 }
 
 /// Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
@@ -520,7 +521,7 @@ pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 		sb.AppendByte((lo >> shift & 0xFF as U64) as U8)
 		j += 1
 	}
-	encoding.Base64Encode(sb.Build())
+	encoding.Base64Encode(sb.Build().Bytes())
 }
 
 /// Generates a cryptographically secure 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key`
@@ -536,7 +537,7 @@ pub fun GenerateClientKeySecure() -> String ! String {
 	if raw.Len() != 16 {
 		return .Err("ws: CSPRNG returned insufficient bytes for Sec-WebSocket-Key")
 	}
-	.Ok(encoding.Base64Encode(BytesToString(raw)))
+	.Ok(encoding.Base64Encode(raw.AsSlice()))
 }
 
 fun StripCrLf(s: String) -> String {
@@ -589,7 +590,7 @@ pub fun BuildClientHandshake(host: String, path: String, key: String, subprotoco
 	for i < keys.Len() {
 		let rawK = keys[i]
 		let cleanK = StripCrLf(rawK.Trim())
-		if cleanK != "" && !IsReservedWsHeader(cleanK.ToLower()) {
+		if cleanK != "" && !IsReservedWsHeader(cleanK.ToAsciiLower()) {
 			let val = StripCrLf(extraHeaders.GetOr(rawK, "").Trim())
 			sb.Append(cleanK)
 			sb.Append(": ")
@@ -606,7 +607,7 @@ fun HeaderHasTokenCI(headerVal: String, expectedLowerToken: String) -> Bool {
 	let parts = headerVal.Split(",")
 	var i = 0
 	for i < parts.Len() {
-		if parts[i].Trim().ToLower() == expectedLowerToken { return true }
+		if parts[i].Trim().ToAsciiLower() == expectedLowerToken { return true }
 		i += 1
 	}
 	false
@@ -616,7 +617,7 @@ fun HeaderHasTokenCI(headerVal: String, expectedLowerToken: String) -> Bool {
 /// returning normalized lowercase response headers on success.
 pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map[String, String] ! String {
 	let expectedAccept = try ComputeAcceptKey(expectedKey)
-	let sep = rawHttpResp.IndexOf("\r\n\r\n")
+	let sep = rawHttpResp.IndexOf("\r\n\r\n") ?? -1
 	if sep < 0 {
 		return .Err("ws: incomplete HTTP response headers (missing CRLFCRLF)")
 	}
@@ -643,11 +644,11 @@ pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map
 			i += 1
 			continue
 		}
-		let colon = line.IndexOf(":")
+		let colon = line.IndexOf(":") ?? -1
 		if colon <= 0 {
 			return .Err("ws: malformed HTTP header line in server handshake")
 		}
-		let name = line.Slice(0, colon).Trim().ToLower()
+		let name = line.Slice(0, colon).Trim().ToAsciiLower()
 		let val = line.Slice(colon + 1, line.Len()).Trim()
 		if headers.Has(name) {
 			headers.Set(name, headers.GetOr(name, "") + ", " + val)
@@ -658,7 +659,7 @@ pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Map
 	}
 
 	let upgradeVal = headers.GetOr("upgrade", "")
-	if upgradeVal.ToLower() != "websocket" {
+	if upgradeVal.ToAsciiLower() != "websocket" {
 		return .Err("ws: missing or invalid Upgrade: websocket header")
 	}
 	let connVal = headers.GetOr("connection", "")
@@ -679,7 +680,7 @@ fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
 	var i = 0
 	for i < keys.Len() {
 		let k = keys[i]
-		if k.Trim().ToLower() == lowerName {
+		if k.Trim().ToAsciiLower() == lowerName {
 			let v = req.headers.GetOr(k, "").Trim()
 			if found == "" {
 				found = v
@@ -1317,13 +1318,13 @@ pub struct WsUrl {
 /// Parses a `ws://` or `wss://` URI per RFC 6455 §3 (rejecting `#fragment` components).
 pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 	let u = wsUrl.Trim()
-	if u.IndexOf("#") >= 0 {
+	if u.IndexOf("#") ?? -1 >= 0 {
 		return .Err("ws: fragment identifiers (#) are forbidden in WebSocket URIs (RFC 6455 §3)")
 	}
 	var scheme = ""
 	var rest = ""
 	var defaultPort: I64 = 80
-	let lower = u.ToLower()
+	let lower = u.ToAsciiLower()
 	if lower.StartsWith("ws://") {
 		scheme = "ws"
 		rest = u.Slice(5, u.Len())
@@ -1357,7 +1358,7 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 	var explicitPort = false
 
 	if authority.StartsWith("[") {
-		let closeBracket = authority.IndexOf("]")
+		let closeBracket = authority.IndexOf("]") ?? -1
 		if closeBracket <= 1 {
 			return .Err("ws: malformed bracketed IPv6 host in WebSocket URL")
 		}
@@ -1374,7 +1375,7 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 			explicitPort = true
 		}
 	} else {
-		let colon = authority.IndexOf(":")
+		let colon = authority.IndexOf(":") ?? -1
 		if colon >= 0 {
 			host = authority.Slice(0, colon)
 			let portStr = authority.Slice(colon + 1, authority.Len())
@@ -1391,7 +1392,7 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 	if host.Len() == 0 { return .Err("ws: empty host in WebSocket URL") }
 	if port <= 0 || port > 65535 { return .Err("ws: port out of range (1..65535)") }
 
-	let fmtHost = if host.IndexOf(":") >= 0 { "[" + host + "]" } else { host }
+	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 { "[" + host + "]" } else { host }
 	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + I64ToString(port) } else { fmtHost }
 	.Ok(WsUrl{
 		scheme: scheme
@@ -1439,10 +1440,14 @@ fun SendAllLocked(sem: ConnWriteLock, stream: net.TcpStream, wire: String) -> Un
 @When(BuildTarget.HAS_NET)
 fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
 	if data.Len() == 0 { return .Ok(.()) }
+	var s = stream
+	let bytes = data.Bytes()
 	var offset = 0
-	for offset < data.Len() {
-		let chunk = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
-		let sent = try stream.Send(chunk)
+	for offset < bytes.Len() {
+		let sent = match s.Write(bytes[offset..bytes.Len()]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
+		}
 		if sent <= 0 { return .Err("ws: socket closed during write") }
 		offset += sent
 	}
@@ -1454,11 +1459,20 @@ fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
 fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! String {
 	let total = data.Len()
 	if total == 0 { return .Ok(.()) }
+	var s = stream
+	let slice = data.AsSlice()
 	var pos: I64 = 0
 	for pos < total {
 		let end = if pos + WS_SEND_CHUNK_BYTES < total { pos + WS_SEND_CHUNK_BYTES } else { total }
-		let chunk = BytesToStringRange(data, pos, end)
-		try SendAllString(stream, chunk)
+		var off = pos
+		for off < end {
+			let sent = match s.Write(slice[off..end]) {
+				.Ok(n) => n
+				.Err(e) => return .Err(e.ToString())
+			}
+			if sent <= 0 { return .Err("ws: socket closed during write") }
+			off += sent
+		}
 		pos = end
 	}
 	.Ok(.())
@@ -1479,14 +1493,17 @@ fun FindCrlfCrlfAt(buf: List[U8], fromPos: I64) -> I64 {
 
 @When(BuildTarget.HAS_NET)
 fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+	var s = stream
 	let buf: List[U8] = []
 	var scanPos: I64 = 0
 	for buf.Len() <= maxHeaderBytes {
-		let chunk = try stream.Recv(HANDSHAKE_CHUNK_BYTES)
-		if chunk.Len() == 0 {
+		let n = match s.Read(buf, HANDSHAKE_CHUNK_BYTES) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.ToString())
+		}
+		if n == 0 {
 			return .Err("ws: connection closed before HTTP handshake completed")
 		}
-		AppendStringBytes(buf, chunk)
 		let sep = FindCrlfCrlfAt(buf, scanPos)
 		if sep >= 0 {
 			if sep + 4 > maxHeaderBytes {
@@ -1548,13 +1565,13 @@ def Conn {
 	/// Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
-		self.stream.SetReadTimeoutMs(timeoutMs)
+		self.stream.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
 	}
 
 	/// Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
-		self.stream.SetWriteTimeoutMs(timeoutMs)
+		self.stream.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
 	}
 
 	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
@@ -1742,19 +1759,18 @@ def Conn {
 				.None => {
 					self.CompactReadBuf()
 					let chunkSize = if self.recvChunkBytes > 0 { self.recvChunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
-					let chunk = match self.stream.Recv(chunkSize) {
+					let n = match self.stream.Read(self.readBuf, chunkSize) {
 						.Ok(c) => c
 						.Err(e) => {
-							if e == "tcp recv timed out" { return .Err(ERR_READ_TIMEOUT) }
+							if e.kind == .TimedOut { return .Err(ERR_READ_TIMEOUT) }
 							self.Shutdown()
-							return .Err(e)
+							return .Err(e.ToString())
 						}
 					}
-					if chunk.Len() == 0 {
+					if n == 0 {
 						self.Shutdown()
 						return .Err("ws: unexpected EOF on WebSocket stream")
 					}
-					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}
@@ -1770,8 +1786,15 @@ pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map
 		return .Err("ws: Connect only supports ws:// over plain std.net.TcpStream")
 	}
 	let key = try GenerateClientKeySecure()
-	let ip = try net.ResolveHost(u.host)
-	var stream = try net.TcpStream.Connect(ip, u.port)
+	let addrs = match net.Resolve(u.host) {
+		.Ok(a) => a
+		.Err(e) => return .Err(e.ToString())
+	}
+	if addrs.Len() == 0 { return .Err("ws: failed to resolve host: " + u.host) }
+	var stream = match net.TcpStream.Connect(net.SocketAddr{ ip: addrs[0]; port: u.port as U16 }) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToString())
+	}
 	_ = stream.SetNoDelay(true)
 	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, subprotocol, extraHeaders)
 	if let .Err(e) = SendAllString(stream, reqWire) {
@@ -1862,7 +1885,7 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 			return .Err(e)
 		}
 	}
-	let firstLineEnd = headPair.0.IndexOf("\r\n")
+	let firstLineEnd = headPair.0.IndexOf("\r\n") ?? -1
 	if firstLineEnd <= 0 || !headPair.0.Slice(0, firstLineEnd).Trim().EndsWith(" HTTP/1.1") {
 		_ = SendAllString(stream, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 		stream.Close()
@@ -1872,7 +1895,7 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 		.Ok(r) => r
 		.Err(e) => {
 			stream.Close()
-			return .Err(e)
+			return .Err(e.ToString())
 		}
 	}
 	AcceptUpgrade(stream, req, headPair.1)
