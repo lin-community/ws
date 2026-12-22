@@ -17,14 +17,14 @@ Pure-Lin RFC 6455 WebSocket wire frame codec, opening handshake verifier, fragme
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.2.2"
+"lin-community/ws" = "0.3.0"
 ```
 
 ```bash
 lin fetch
 ```
 
-`lin-community/tls` (>= 0.1.9) is fetched transitively for `wss://`; plain `ws://` and the in-memory codec require no OS TLS libraries.
+`lin-community/tls` (>= 0.2.0) is fetched transitively for `wss://`; plain `ws://` and the in-memory codec require no OS TLS libraries.
 
 ## Usage
 

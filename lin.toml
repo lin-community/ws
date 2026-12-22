@@ -1,6 +1,6 @@
 [package]
 name = "ws"
-version = "0.2.2"
+version = "0.3.0"
 lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin RFC 6455 WebSocket frame codec, handshake verifier, fragmentation assembler, and std.net client/server."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 RFC 6455 WebSocket 帧编解码、握手校�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.1.9"
+"lin-community/tls" = ">=0.2.0"
