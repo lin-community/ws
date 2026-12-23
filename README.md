@@ -18,7 +18,7 @@ Pure-Lin RFC 6455 WebSocket wire frame codec, opening handshake verifier, fragme
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.3.0"
+"lin-community/ws" = "0.3.1"
 ```
 
 ```bash
