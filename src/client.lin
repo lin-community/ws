@@ -136,6 +136,7 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 		closeSent: false
 		writeSem: NewConnWriteLock()
 		transport: .Some(transport)
+		writeState: .Some(NewConnWriteState())
 	})
 }
 

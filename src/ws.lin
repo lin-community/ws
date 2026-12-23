@@ -104,7 +104,7 @@ def Opcode {
 }
 
 /// Default socket receive chunk size for WebSocket connections (bytes).
-pub const DEFAULT_RECV_CHUNK_BYTES: I64 = 4096
+pub const DEFAULT_RECV_CHUNK_BYTES: I64 = 32768
 
 const WS_COMPACT_THRESHOLD_BYTES: I64 = 65536
 const HANDSHAKE_CHUNK_BYTES: I64 = 4096
@@ -174,7 +174,7 @@ fun AppendBytes(dst: List[U8], src: List[U8]) {
 }
 
 /// Strictly validates `bytes` against RFC 3629 UTF-8 (rejecting overlong sequences, surrogates, and `> U+10FFFF`).
-pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
+fun IsValidUtf8Slice(bytes: Slice[U8]) -> Bool {
 	let n = bytes.Len()
 	var i = 0
 	for i < n {
@@ -220,6 +220,11 @@ pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
 		}
 	}
 	true
+}
+
+/// Strictly validates `bytes` against RFC 3629 UTF-8 (rejecting overlong sequences, surrogates, and `> U+10FFFF`).
+pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
+	IsValidUtf8Slice(bytes.AsSlice())
 }
 
 /// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.

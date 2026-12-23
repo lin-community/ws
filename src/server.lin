@@ -48,6 +48,7 @@ fun AcceptUpgradeTransport(stream: net.TcpStream, var transport: Transport, req:
 		closeSent: false
 		writeSem: NewConnWriteLock()
 		transport: .Some(transport)
+		writeState: .Some(NewConnWriteState())
 	})
 }
 

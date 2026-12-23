@@ -42,6 +42,20 @@ fun MaskBytesRaw(dst: *U8, src: *U8, count: I64, maskKey: Array[U8, 4]) {
 	}
 }
 
+/// Appends `src` XOR-masked with `maskKey` into `dst` using the 64-bit `@NoGC` kernel.
+pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
+	let n = src.Len()
+	if n == 0 { return }
+	let oldLen = dst.Len()
+	dst.Reserve(n)
+	fixed (dst, src) {
+		unsafe {
+			dst.SetLen(oldLen + n)
+			MaskBytesRaw((dst.AsPtr() + oldLen) as *U8, src.AsPtr() as *U8, n, maskKey)
+		}
+	}
+}
+
 /// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
 pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
 	let n = src.Len()

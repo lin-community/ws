@@ -2658,3 +2658,669 @@ fun BenchWsMaskInto64KB(b: ^testing.Bench) {
 		b.Keep(dst.Len())
 	})
 }
+
+@Test
+fun TestDiffEncodeSliceIntoMatchesEncodeFrame(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 2, 3, 4, 7, 8, 15, 31, 32, 33, 64, 125, 126, 127, 128, 1024, 65535, 65536]
+	let opcodes: List[Opcode] = [.Text, .Binary]
+	var cases: I64 = 0
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		let payload: List[U8] = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			payload.Push((i * 37 + li * 13 + 0x41 & 0x7F) as U8)
+			i += 1
+		}
+		var maskKey = Array[U8, 4].Zero()
+		maskKey[0] = (0xA5 ^ li * 7 & 0xFF) as U8
+		maskKey[1] = (0x5A ^ li * 11 & 0xFF) as U8
+		maskKey[2] = (0x3C ^ li * 17 & 0xFF) as U8
+		maskKey[3] = (0xC3 ^ li * 23 & 0xFF) as U8
+
+		var oi: I64 = 0
+		for oi < opcodes.Len() {
+			let op = opcodes[oi]
+			var mi: I64 = 0
+			for mi < 2 {
+				let masked = mi == 1
+				let frame = if masked { Frame.NewMasked(true, op, maskKey, payload) } else { Frame.New(true, op, payload) }
+				let expected = match EncodeFrame(frame) {
+					.Ok(b) => b
+					.Err(e) => {
+						t.Fail("EncodeFrame failed: " + e)
+						return
+					}
+				}
+				let dstSlice: List[U8] = []
+				if let .Err(e) = EncodeSliceInto(dstSlice, true, op, masked, maskKey, payload.AsSlice()) {
+					t.Fail("EncodeSliceInto failed: " + e)
+					return
+				}
+				t.Assert(BytesEqualForTest(dstSlice, expected), "EncodeSliceInto mismatch for len=" + I64ToString(n))
+
+				let dstFrame: List[U8] = []
+				if let .Err(e) = EncodeFrameInto(dstFrame, frame) {
+					t.Fail("EncodeFrameInto failed: " + e)
+					return
+				}
+				t.Assert(BytesEqualForTest(dstFrame, expected), "EncodeFrameInto mismatch for len=" + I64ToString(n))
+
+				if !masked {
+					let dstSrv: List[U8] = []
+					if let .Err(e) = EncodeServerFrameInto(dstSrv, op, payload.AsSlice()) {
+						t.Fail("EncodeServerFrameInto failed: " + e)
+						return
+					}
+					t.Assert(BytesEqualForTest(dstSrv, expected), "EncodeServerFrameInto mismatch for len=" + I64ToString(n))
+				}
+				cases += 1
+				mi += 1
+			}
+			oi += 1
+		}
+		li += 1
+	}
+	t.Assert(cases >= 60, "expected at least 60 differential cases")
+
+	// Control frame validation parity (invalid >125B Ping, fragmented Ping, 1-byte Close)
+	let tooBig: List[U8] = List[U8].WithCapacity(126)
+	var k: I64 = 0
+	for k < 126 {
+		tooBig.Push(0x42 as U8)
+		k += 1
+	}
+	let dummyDst: List[U8] = []
+	let zeroKey = Array[U8, 4].Zero()
+	if let .Ok(_) = EncodeSliceInto(dummyDst, true, .Ping, false, zeroKey, tooBig.AsSlice()) {
+		t.Fail("EncodeSliceInto must reject >125B Ping control frame")
+	}
+	let emptyCtrl: List[U8] = []
+	if let .Ok(_) = EncodeSliceInto(dummyDst, false, .Ping, false, zeroKey, emptyCtrl.AsSlice()) {
+		t.Fail("EncodeSliceInto must reject fragmented Ping control frame")
+	}
+	let oneByte: List[U8] = [0x03 as U8]
+	if let .Ok(_) = EncodeSliceInto(dummyDst, true, .Close, false, zeroKey, oneByte.AsSlice()) {
+		t.Fail("EncodeSliceInto must reject 1-byte Close frame")
+	}
+	t.Equal(dummyDst.Len(), 0)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ConnectLoopbackWithState(t: ^testing.Test) -> ?struct(Conn, Conn) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr{ ip: net.IpAddr.LocalhostV4(); port: 0u16 }) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return .None
+		}
+	}
+	let port = listener.Port()
+	let acceptTask = spawn {
+		var l = listener
+		var srvOpt: ?Conn = .None
+		match l.Accept() {
+			.Ok(tcp) => {
+				if let .Ok(c) = AcceptStream(tcp) {
+					srvOpt = .Some(c)
+				}
+			}
+			.Err(_) => {}
+		}
+		l.Close()
+		srvOpt
+	}
+	let client = match Connect("ws://127.0.0.1:" + I64ToString(port) + "/perf") {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = acceptTask.Join()
+			t.Fail("Connect failed: " + e)
+			return .None
+		}
+	}
+	let server = match acceptTask.Join() {
+		.Some(c) => c
+		.None => {
+			var c = client
+			c.Shutdown()
+			t.Fail("AcceptStream failed")
+			return .None
+		}
+	}
+	.Some(.(client, server))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun PackMaskKeyU32(k: Array[U8, 4]) -> U32 {
+	k[0] as U32 << 24 as U32 | k[1] as U32 << 16 as U32 | k[2] as U32 << 8 as U32 | k[3] as U32
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadRawWireFrame(var conn: Conn, requireMasked: Bool) -> ?Frame {
+	var out: ?Frame = .None
+	for {
+		match DecodeFrameAt(conn.readBuf, conn.readPos, requireMasked, conn.maxFrameBytes) {
+			.Ok(.Some(pair)) => {
+				conn.readPos = pair.1
+				conn.CompactReadBuf()
+				out = .Some(pair.0)
+				break
+			}
+			.Ok(.None) => {
+				conn.CompactReadBuf()
+				match conn.ReadTransport(conn.readBuf, conn.recvChunkBytes) {
+					.Ok(n) => {
+						if n <= 0 { break }
+					}
+					.Err(_) => break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	out
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
+	let pair = match ConnectLoopbackWithState(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var client = pair.0
+	var server = pair.1
+	defer {
+		client.Shutdown()
+	}
+	defer {
+		server.Shutdown()
+	}
+	client.SetReadTimeoutMs(5000)
+
+	let emptyBytes: List[U8] = []
+	let emptyBatch: List[List[U8]] = []
+	let validFrame: List[U8] = []
+	if let .Err(e) = EncodeServerFrameInto(validFrame, .Text, "broadcast-ok".Bytes()) {
+		t.Fail("EncodeServerFrameInto failed: " + e)
+		return
+	}
+	let validBatch: List[List[U8]] = [validFrame]
+
+	// Client must reject all SendPreEncoded* methods (empty and non-empty).
+	if let .Ok(_) = client.SendPreEncoded(emptyBytes.AsSlice()) {
+		t.Fail("client must reject empty SendPreEncoded")
+	}
+	if let .Ok(_) = client.SendPreEncoded(validFrame.AsSlice()) {
+		t.Fail("client must reject SendPreEncoded")
+	}
+	if let .Ok(_) = client.SendPreEncodedBytes(emptyBytes) {
+		t.Fail("client must reject empty SendPreEncodedBytes")
+	}
+	if let .Ok(_) = client.SendPreEncodedBytes(validFrame) {
+		t.Fail("client must reject SendPreEncodedBytes")
+	}
+	if let .Ok(_) = client.SendPreEncodedBatch(emptyBatch.AsSlice()) {
+		t.Fail("client must reject empty SendPreEncodedBatch")
+	}
+	if let .Ok(_) = client.SendPreEncodedBatch(validBatch.AsSlice()) {
+		t.Fail("client must reject SendPreEncodedBatch")
+	}
+	t.Assert(!client.IsClosed(), "client validation errors must not close connection")
+
+	// Server accepts empty fast-returns.
+	if let .Err(e) = server.SendPreEncoded(emptyBytes.AsSlice()) {
+		t.Fail("server empty SendPreEncoded failed: " + e)
+	}
+	if let .Err(e) = server.SendPreEncodedBytes(emptyBytes) {
+		t.Fail("server empty SendPreEncodedBytes failed: " + e)
+	}
+	if let .Err(e) = server.SendPreEncodedBatch(emptyBatch.AsSlice()) {
+		t.Fail("server empty SendPreEncodedBatch failed: " + e)
+	}
+
+	// Server must reject truncated (<2B) and masked frames on all three APIs.
+	let truncated: List[U8] = [0x81 as U8]
+	let maskedFrame: List[U8] = [0x81 as U8, 0x80 as U8, 0x11 as U8, 0x22 as U8, 0x33 as U8, 0x44 as U8]
+	let badTruncBatch: List[List[U8]] = [validFrame, truncated]
+	let badMaskBatch: List[List[U8]] = [validFrame, maskedFrame]
+	if let .Ok(_) = server.SendPreEncoded(truncated.AsSlice()) {
+		t.Fail("server must reject truncated SendPreEncoded")
+	}
+	if let .Ok(_) = server.SendPreEncoded(maskedFrame.AsSlice()) {
+		t.Fail("server must reject masked SendPreEncoded")
+	}
+	if let .Ok(_) = server.SendPreEncodedBytes(truncated) {
+		t.Fail("server must reject truncated SendPreEncodedBytes")
+	}
+	if let .Ok(_) = server.SendPreEncodedBytes(maskedFrame) {
+		t.Fail("server must reject masked SendPreEncodedBytes")
+	}
+	if let .Ok(_) = server.SendPreEncodedBatch(badTruncBatch.AsSlice()) {
+		t.Fail("server must reject batch containing truncated frame")
+	}
+	if let .Ok(_) = server.SendPreEncodedBatch(badMaskBatch.AsSlice()) {
+		t.Fail("server must reject batch containing masked frame")
+	}
+	t.Assert(!server.IsClosed(), "server validation errors must not close connection")
+
+	// Round-trip valid pre-encoded frames including batch chunking across > 262144 bytes.
+	if let .Err(e) = server.SendPreEncoded(validFrame.AsSlice()) {
+		t.Fail("SendPreEncoded failed: " + e)
+		return
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(s)) => t.Equal(s, "broadcast-ok")
+		_ => t.Fail("expected broadcast-ok from SendPreEncoded")
+	}
+
+	if let .Err(e) = server.SendPreEncodedBytes(validFrame) {
+		t.Fail("SendPreEncodedBytes failed: " + e)
+		return
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(s)) => t.Equal(s, "broadcast-ok")
+		_ => t.Fail("expected broadcast-ok from SendPreEncodedBytes")
+	}
+
+	// Build 3 x 128 KiB frames (total > 262144 B to exercise chunked flush) + 1 empty entry.
+	let bigPayload = BenchMakePayload(131072)
+	let bigFrame: List[U8] = []
+	if let .Err(e) = EncodeServerFrameInto(bigFrame, .Binary, bigPayload.AsSlice()) {
+		t.Fail("EncodeServerFrameInto 128KiB failed: " + e)
+		return
+	}
+	let chunkBatch: List[List[U8]] = [bigFrame, emptyBytes, bigFrame, bigFrame]
+	let sendChunkTask = spawn {
+		var s = server
+		var ok = true
+		if let .Err(_) = s.SendPreEncodedBatch(chunkBatch.AsSlice()) {
+			ok = false
+		}
+		ok
+	}
+	var bi: I64 = 0
+	for bi < 3 {
+		match client.ReadEvent() {
+			.Ok(.Binary(b)) => t.Equal(b.Len(), 131072)
+			_ => t.Fail("expected 128KiB binary frame from chunked batch")
+		}
+		bi += 1
+	}
+	t.Assert(sendChunkTask.Join(), "SendPreEncodedBatch chunked must succeed")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestMaskPoolRefillErrorNonDeadlockAndWriteBufShrink(t: ^testing.Test) {
+	let pair = match ConnectLoopbackWithState(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var client = pair.0
+	var server = pair.1
+	defer {
+		client.Shutdown()
+	}
+	defer {
+		server.Shutdown()
+	}
+	server.SetReadTimeoutMs(10000)
+
+	// 1. Default recvChunkBytes raised to 32768 (O-1).
+	t.Equal(DEFAULT_RECV_CHUNK_BYTES, 32768)
+	t.Equal(client.recvChunkBytes, 32768)
+	t.Equal(server.recvChunkBytes, 32768)
+
+	// 2. Send 300 client frames to verify maskPool refills across 128-key (512B) boundary.
+	let send300 = spawn {
+		var c = client
+		var ok = true
+		var i: I64 = 0
+		for i < 300 {
+			if let .Err(_) = c.SendText("m-" + I64ToString(i)) {
+				ok = false
+				break
+			}
+			i += 1
+		}
+		ok
+	}
+	var prevKey: U32 = 0 as U32
+	var received: I64 = 0
+	var adjDupes: I64 = 0
+	for received < 300 {
+		match ReadRawWireFrame(var server, true) {
+			.Some(f) => {
+				t.Assert(f.masked, "client frame must be masked")
+				let k = PackMaskKeyU32(f.maskKey)
+				if received > 0 && k == prevKey {
+					adjDupes += 1
+				}
+				prevKey = k
+			}
+			.None => {
+				t.Fail("failed reading raw frame " + I64ToString(received))
+				break
+			}
+		}
+		received += 1
+	}
+	t.Assert(send300.Join(), "sending 300 masked frames must succeed")
+	t.Equal(received, 300)
+	t.Equal(adjDupes, 0)
+	match client.writeState {
+		.Some(st) => {
+			t.Equal(st.maskPool.Len(), 512)
+			t.Equal(st.maskPoolPos, 176)
+		}
+		.None => t.Fail("client writeState must be initialized")
+	}
+
+	// 3. Error-path non-deadlock: >125B control frame fails without closing or leaking writeSem.
+	let oversizedCtrl: List[U8] = List[U8].WithCapacity(126)
+	var ci: I64 = 0
+	for ci < 126 {
+		oversizedCtrl.Push(0x55 as U8)
+		ci += 1
+	}
+	if let .Ok(_) = client.SendPing(oversizedCtrl) {
+		t.Fail("SendPing >125B must fail")
+	}
+	if let .Ok(_) = client.SendFrame(Frame.NewMasked(false, .Ping, Array[U8, 4].Zero(), [])) {
+		t.Fail("fragmented SendFrame Ping must fail")
+	}
+	t.Assert(!client.IsClosed(), "control frame validation error must keep connection open")
+	if let .Err(e) = client.SendText("after-error-ok") {
+		t.Fail("SendText after invalid control frame failed (possible writeSem leak): " + e)
+	}
+	match server.ReadEvent() {
+		.Ok(.Text(s)) => t.Equal(s, "after-error-ok")
+		_ => t.Fail("server did not receive post-error frame")
+	}
+
+	// 4. 512 KiB send shrinks writeBuf back down after send (<= 262144 cap).
+	let huge = BenchMakePayload(524288)
+	let recvHuge = spawn {
+		var s = server
+		var ok = false
+		match s.ReadEvent() {
+			.Ok(.Binary(b)) => {
+				ok = b.Len() == 524288
+			}
+			_ => {}
+		}
+		ok
+	}
+	if let .Err(e) = client.SendBinarySlice(huge.AsSlice()) {
+		t.Fail("512 KiB SendBinarySlice failed: " + e)
+	}
+	t.Assert(recvHuge.Join(), "server must receive full 512 KiB binary frame")
+	match client.writeState {
+		.Some(st) => {
+			t.Assert(st.writeBuf.Cap() <= 262144, "writeBuf must shrink after 512 KiB send")
+		}
+		.None => t.Fail("client writeState must be initialized")
+	}
+	if let .Err(e) = client.SendText("small-after-huge") {
+		t.Fail("small send after 512 KiB shrink failed: " + e)
+	}
+	match server.ReadEvent() {
+		.Ok(.Text(s)) => t.Equal(s, "small-after-huge")
+		_ => t.Fail("server did not receive post-shrink small frame")
+	}
+	match client.writeState {
+		.Some(st) => {
+			t.Assert(st.writeBuf.Cap() <= 262144, "writeBuf must stay bounded after small send")
+		}
+		.None => t.Fail("client writeState must be initialized")
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentClientSendNoMaskKeyReuse(t: ^testing.Test) {
+	let pair = match ConnectLoopbackWithState(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let clientBase = pair.0
+	let serverBase = pair.1
+	let numTasks: I64 = 4
+	let msgsPerTask: I64 = 100
+	let totalMsgs = numTasks * msgsPerTask
+
+	let serverTask = spawn {
+		var srv = serverBase
+		srv.SetReadTimeoutMs(10000)
+		let seenKeys: Map[U32, Bool] = [:]
+		var expected = Array[I64, 4].Zero()
+		var ok = true
+		var received: I64 = 0
+		for received < totalMsgs {
+			match ReadRawWireFrame(var srv, true) {
+				.Some(f) => {
+					if !f.masked || f.payload.Len() != 64 {
+						ok = false
+						break
+					}
+					let id = f.payload[0] as I64
+					let seq = f.payload[1] as I64
+					if id < 0 || id >= numTasks || seq != expected[id] {
+						ok = false
+						break
+					}
+					expected[id] = seq + 1
+					let keyU32 = PackMaskKeyU32(f.maskKey)
+					if let .Some(_) = seenKeys.Get(keyU32) {
+						ok = false
+						break
+					}
+					seenKeys.Set(keyU32, true)
+				}
+				.None => {
+					ok = false
+					break
+				}
+			}
+			received += 1
+		}
+		ok && received == totalMsgs && seenKeys.Len() == totalMsgs
+	}
+
+	let tasks: List[Task[Bool]] = []
+	var ti: I64 = 0
+	for ti < numTasks {
+		let id = ti
+		tasks.Push(spawn {
+			var c = clientBase
+			let payload: List[U8] = List[U8].WithCapacity(64)
+			var bi: I64 = 0
+			for bi < 64 {
+				payload.Push(id as U8)
+				bi += 1
+			}
+			var ok = true
+			var seq: I64 = 0
+			for seq < msgsPerTask {
+				payload[1] = seq as U8
+				if let .Err(_) = c.SendBinarySlice(payload.AsSlice()) {
+					ok = false
+					break
+				}
+				seq += 1
+			}
+			ok
+		})
+		ti += 1
+	}
+
+	var allSent = true
+	for task in tasks {
+		if !task.Join() {
+			allSent = false
+		}
+	}
+	t.Assert(allSent, "all 4 concurrent client senders must succeed")
+	t.Assert(serverTask.Join(), "all 400 concurrent client frames must decode with unique masking keys")
+	match clientBase.writeState {
+		.Some(st) => {
+			t.Equal(st.maskPool.Len(), 512)
+			t.Equal(st.maskPoolPos, 64)
+		}
+		.None => t.Fail("clientBase writeState must be initialized")
+	}
+	var cClose = clientBase
+	var sClose = serverBase
+	cClose.Shutdown()
+	sClose.Shutdown()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentServerPreEncodedAndBinarySlice(t: ^testing.Test) {
+	let pair = match ConnectLoopbackWithState(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let clientBase = pair.0
+	let serverBase = pair.1
+	let numTasks: I64 = 8
+	let iters: I64 = 50
+	// Tasks 0..2 use SendBinarySlice (1 frame/iter), 3..5 use SendPreEncodedBytes (1 frame/iter),
+	// 6..7 use SendPreEncodedBatch (2 frames/iter).
+	let totalFrames: I64 = 6 * iters + 2 * iters * 2
+
+	let clientTask = spawn {
+		var cli = clientBase
+		cli.SetReadTimeoutMs(10000)
+		var counts = Array[I64, 8].Zero()
+		var ok = true
+		var got: I64 = 0
+		for got < totalFrames {
+			match cli.ReadEvent() {
+				.Ok(.Binary(b)) => {
+					if b.Len() != 128 {
+						ok = false
+						break
+					}
+					let id = b[0] as I64
+					if id < 0 || id >= numTasks {
+						ok = false
+						break
+					}
+					let fill = id as U8
+					var k: I64 = 1
+					for k < 128 {
+						if b[k] != fill {
+							ok = false
+							break
+						}
+						k += 1
+					}
+					if !ok { break }
+					counts[id] = counts[id] + 1
+				}
+				_ => {
+					ok = false
+					break
+				}
+			}
+			got += 1
+		}
+		var ci: I64 = 0
+		for ci < numTasks {
+			let expectedCount = if ci >= 6 { iters * 2 } else { iters }
+			if counts[ci] != expectedCount {
+				ok = false
+			}
+			ci += 1
+		}
+		ok && got == totalFrames
+	}
+
+	let tasks: List[Task[Bool]] = []
+	var ti: I64 = 0
+	for ti < numTasks {
+		let id = ti
+		tasks.Push(spawn {
+			var srv = serverBase
+			let payload: List[U8] = List[U8].WithCapacity(128)
+			var bi: I64 = 0
+			for bi < 128 {
+				payload.Push(id as U8)
+				bi += 1
+			}
+			let preEncoded: List[U8] = []
+			var ok = true
+			if let .Err(_) = EncodeServerFrameInto(preEncoded, .Binary, payload.AsSlice()) {
+				ok = false
+			}
+			let batch: List[List[U8]] = [preEncoded, preEncoded]
+			var seq: I64 = 0
+			for ok && seq < iters {
+				if id < 3 {
+					if let .Err(_) = srv.SendBinarySlice(payload.AsSlice()) {
+						ok = false
+					}
+				} else if id < 6 {
+					if let .Err(_) = srv.SendPreEncodedBytes(preEncoded) {
+						ok = false
+					}
+				} else {
+					if let .Err(_) = srv.SendPreEncodedBatch(batch.AsSlice()) {
+						ok = false
+					}
+				}
+				seq += 1
+			}
+			ok
+		})
+		ti += 1
+	}
+
+	var allSent = true
+	for task in tasks {
+		if !task.Join() {
+			allSent = false
+		}
+	}
+	t.Assert(allSent, "all 8 concurrent server senders must succeed")
+	t.Assert(clientTask.Join(), "client must receive all 500 intact concurrent server frames")
+	var cClose = clientBase
+	var sClose = serverBase
+	cClose.Shutdown()
+	sClose.Shutdown()
+}
+
+@Bench
+fun BenchWsEncodeSliceInto1KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(1024)
+	let key = BenchMakeMaskKey()
+	let dst: List[U8] = List[U8].WithCapacity(1040)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		dst.Clear()
+		match EncodeSliceInto(dst, true, .Binary, true, key, payload.AsSlice()) {
+			.Ok(_) => b.Keep(dst.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchWsEncodeSliceInto64KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	let dst: List[U8] = List[U8].WithCapacity(65560)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		dst.Clear()
+		match EncodeSliceInto(dst, true, .Binary, true, key, payload.AsSlice()) {
+			.Ok(_) => b.Keep(dst.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
