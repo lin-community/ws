@@ -50,7 +50,7 @@ fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
 			}
 		}
 	}
-	.Err("ws: connect failed for " + u.host + ":" + I64ToString(u.port) + ": " + lastErr)
+	.Err("ws: connect failed for " + u.host + ":" + u.port.ToString() + ": " + lastErr)
 }
 
 fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsClientConfig ! String {

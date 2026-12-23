@@ -460,7 +460,7 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! String {
 	if port <= 0 || port > 65535 { return .Err("ws: port out of range (1..65535)") }
 
 	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 { "[" + host + "]" } else { host }
-	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + I64ToString(port) } else { fmtHost }
+	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + port.ToString() } else { fmtHost }
 	.Ok(WsUrl{
 		scheme: scheme
 		host: host

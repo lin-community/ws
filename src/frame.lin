@@ -85,7 +85,7 @@ def Frame {
 /// Validates and builds a RFC 6455 Close control frame payload (`2-byte code + UTF-8 reason`).
 pub fun BuildClosePayload(code: I64, reason: String) -> List[U8] ! String {
 	if !CloseCode.IsValidWireCode(code) {
-		return .Err("ws: invalid close code for wire transmission: " + I64ToString(code))
+		return .Err("ws: invalid close code for wire transmission: " + code.ToString())
 	}
 	if !reason.IsValidUtf8() { return .Err("ws: close reason must be valid UTF-8") }
 	if 2 + reason.Len() > 125 {
@@ -114,7 +114,7 @@ fun ValidateClosePayloadSlice(payload: Slice[U8]) -> Unit ! String {
 	if n == 1 { return .Err("ws: close frame payload cannot be 1 byte") }
 	let code = payload[0] as I64 << 8 | payload[1] as I64
 	if !CloseCode.IsValidWireCode(code) {
-		return .Err("ws: invalid close status code on wire: " + I64ToString(code))
+		return .Err("ws: invalid close status code on wire: " + code.ToString())
 	}
 	if n > 2 && !IsValidUtf8Slice(payload[2..n]) {
 		return .Err("ws: invalid UTF-8 in close frame reason")
