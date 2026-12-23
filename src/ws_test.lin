@@ -1,11 +1,13 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.crypto
+import std.encoding
 import std.http
 import std.net
 import std.rand
 import std.testing
 import std.time
-import tls
+import std.tls
 
 @Test
 fun TestSha1FipsVectors(t: ^testing.Test) {
@@ -1081,7 +1083,7 @@ fun NewTestConnWithClosedStream(t: ^testing.Test, isClient: Bool, readBuf: List[
 	listener.Close()
 	let headers: Map[String, String] = [:]
 	.Some(Conn{
-		stream: stream
+		stream: .Some(stream)
 		isClient: isClient
 		readBuf: readBuf
 		readPos: 0
@@ -1347,7 +1349,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		}
 	}
 	let clientConn = Conn{
-		stream: clientStream
+		stream: .Some(clientStream)
 		isClient: true
 		readBuf: headPair.1
 		readPos: 0
@@ -2246,9 +2248,14 @@ fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
 	let wireStr = BytesToString(wire)
 	let senderConn = client
 	let senderTask = spawn {
-		match SendAllString(senderConn.stream, wireStr) {
-			.Ok(_) => "ok"
-			.Err(e) => "send err: " + e
+		match senderConn.stream {
+			.Some(st) => {
+				match SendAllString(st, wireStr) {
+					.Ok(_) => "ok"
+					.Err(e) => "send err: " + e
+				}
+			}
+			.None => "send err: missing stream"
 		}
 	}
 
@@ -2474,17 +2481,121 @@ fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
 	listener.Close()
 }
 
+fun TestDerPushSlice(dst: List[U8], src: Slice[U8]) {
+	dst.AppendSlice(src)
+}
+
+fun TestDerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else {
+		out.Push(0x82u8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	}
+	TestDerPushSlice(out, body)
+	out
+}
+
+fun TestEncodePemBlock(label: String, der: Slice[U8]) -> String {
+	let b64 = encoding.Base64Encode(der)
+	let sb = StringBuilder.WithCapacity(b64.Len() + label.Len() * 2 + 48)
+	sb.Append("-----BEGIN ")
+	sb.Append(label)
+	sb.Append("-----\n")
+	var off: I64 = 0
+	for off < b64.Len() {
+		let end = if off + 64 < b64.Len() { off + 64 } else { b64.Len() }
+		sb.Append(b64[off..end])
+		sb.Append("\n")
+		off = end
+	}
+	sb.Append("-----END ")
+	sb.Append(label)
+	sb.Append("-----\n")
+	sb.Build()
+}
+
+/// Builds a self-signed DER X.509 v3 Ed25519 certificate for `localhost` / `127.0.0.1` (valid 2020..2035).
+fun BuildTestSelfSignedTlsConfig() -> struct(tls.TlsServerConfig, String) {
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x13u8
+	seed[1] = 0x37u8
+	seed[31] = 0x42u8
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let ver = TestDerWrap(0xA0u8, TestDerWrap(0x02u8, b"\x02").AsSlice())
+	let serial = TestDerWrap(0x02u8, b"\x01")
+	let edAlg = TestDerWrap(0x30u8, TestDerWrap(0x06u8, b"\x2b\x65\x70").AsSlice())
+	let cnAtv = List[U8].WithCapacity(24)
+	TestDerPushSlice(cnAtv, TestDerWrap(0x06u8, b"\x55\x04\x03").AsSlice())
+	TestDerPushSlice(cnAtv, TestDerWrap(0x0Cu8, b"localhost").AsSlice())
+	let name = TestDerWrap(0x30u8, TestDerWrap(0x31u8, TestDerWrap(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+	let valBody = List[U8].WithCapacity(32)
+	TestDerPushSlice(valBody, TestDerWrap(0x17u8, b"200101000000Z").AsSlice())
+	TestDerPushSlice(valBody, TestDerWrap(0x17u8, b"350101000000Z").AsSlice())
+	let validity = TestDerWrap(0x30u8, valBody.AsSlice())
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	TestDerPushSlice(pkBits, pubKey.AsSlice())
+	let spkiBody = List[U8].WithCapacity(48)
+	TestDerPushSlice(spkiBody, edAlg.AsSlice())
+	TestDerPushSlice(spkiBody, TestDerWrap(0x03u8, pkBits.AsSlice()).AsSlice())
+	let spki = TestDerWrap(0x30u8, spkiBody.AsSlice())
+	let bcExtBody = List[U8].WithCapacity(24)
+	TestDerPushSlice(bcExtBody, TestDerWrap(0x06u8, b"\x55\x1d\x13").AsSlice())
+	TestDerPushSlice(bcExtBody, TestDerWrap(0x04u8, TestDerWrap(0x30u8, TestDerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice())
+	let bcExt = TestDerWrap(0x30u8, bcExtBody.AsSlice())
+	let sanNames = List[U8].WithCapacity(24)
+	TestDerPushSlice(sanNames, TestDerWrap(0x82u8, b"localhost").AsSlice())
+	TestDerPushSlice(sanNames, TestDerWrap(0x87u8, b"\x7f\x00\x00\x01").AsSlice())
+	let sanExtBody = List[U8].WithCapacity(40)
+	TestDerPushSlice(sanExtBody, TestDerWrap(0x06u8, b"\x55\x1d\x11").AsSlice())
+	TestDerPushSlice(sanExtBody, TestDerWrap(0x04u8, TestDerWrap(0x30u8, sanNames.AsSlice()).AsSlice()).AsSlice())
+	let sanExt = TestDerWrap(0x30u8, sanExtBody.AsSlice())
+	let extsList = List[U8].WithCapacity(72)
+	TestDerPushSlice(extsList, bcExt.AsSlice())
+	TestDerPushSlice(extsList, sanExt.AsSlice())
+	let exts = TestDerWrap(0xA3u8, TestDerWrap(0x30u8, extsList.AsSlice()).AsSlice())
+	let tbsBody = List[U8].WithCapacity(256)
+	TestDerPushSlice(tbsBody, ver.AsSlice())
+	TestDerPushSlice(tbsBody, serial.AsSlice())
+	TestDerPushSlice(tbsBody, edAlg.AsSlice())
+	TestDerPushSlice(tbsBody, name.AsSlice())
+	TestDerPushSlice(tbsBody, validity.AsSlice())
+	TestDerPushSlice(tbsBody, name.AsSlice())
+	TestDerPushSlice(tbsBody, spki.AsSlice())
+	TestDerPushSlice(tbsBody, exts.AsSlice())
+	let tbs = TestDerWrap(0x30u8, tbsBody.AsSlice())
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	TestDerPushSlice(sigBits, sig.AsSlice())
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	TestDerPushSlice(certBody, tbs.AsSlice())
+	TestDerPushSlice(certBody, edAlg.AsSlice())
+	TestDerPushSlice(certBody, TestDerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
+	let certDer = TestDerWrap(0x30u8, certBody.AsSlice())
+	let certPem = TestEncodePemBlock("CERTIFICATE", certDer.AsSlice())
+	let cfg = tls.TlsServerConfig{
+		certChainDer: [certDer]
+		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
+		alpn: ["http/1.1"]
+	}
+	.(cfg, certPem)
+}
+
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail("self-signed config failed: " + e)
-			return
-		}
-	}
-	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let pair = BuildTestSelfSignedTlsConfig()
+	var srvCfg = pair.0
+	let certPem = pair.1
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
@@ -2584,14 +2695,9 @@ fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestLoopbackWssRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail("self-signed config failed: " + e)
-			return
-		}
-	}
-	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let pair = BuildTestSelfSignedTlsConfig()
+	var srvCfg = pair.0
+	let certPem = pair.1
 
 	// Untrusted self-signed cert: system roots (empty rootCaPem) must reject.
 	let badCertOpts = ConnectOptions{}
@@ -3323,4 +3429,159 @@ fun BenchWsEncodeSliceInto64KBMasked(b: ^testing.Bench) {
 			.Err(_) => b.Keep(0)
 		}
 	})
+}
+
+@Bench
+fun BenchWsMaskSliceInto64KB(b: ^testing.Bench) {
+	let payload = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	let dst: List[U8] = List[U8].WithCapacity(payload.Len())
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		dst.Clear()
+		MaskSliceInto(dst, payload.AsSlice(), key)
+		b.Keep(dst.Len())
+	})
+}
+
+fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8], msg: String) -> Bool {
+	if got.Len() != want.Len() {
+		t.Fail(msg + ": len " + got.Len().ToString() + " != " + want.Len().ToString())
+		return false
+	}
+	var i: I64 = 0
+	for i < got.Len() {
+		if got[i] != want[i] {
+			t.Fail(msg + ": byte " + i.ToString() + " mismatch")
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestDiffMaskSimdVsScalarRandom256(t: ^testing.Test) {
+	var rng = rand.Rng.FromSeed(0x5EED_6455_0400u64)
+	let maxBufLen: I64 = 4200
+	let buf: List[U8] = List[U8].WithCapacity(maxBufLen)
+	var bi: I64 = 0
+	for bi < maxBufLen {
+		buf.Push((rng.NextU64() & 0xFFu64) as U8)
+		bi += 1
+	}
+
+	let gotSimd: List[U8] = List[U8].WithCapacity(maxBufLen)
+	let gotScalar: List[U8] = List[U8].WithCapacity(maxBufLen)
+	var caseIdx: I64 = 0
+	for caseIdx < 256 {
+		let offset = (rng.NextU64() % 64u64) as I64
+		let length = if caseIdx < 40 { caseIdx } else { (rng.NextU64() % 4096u64) as I64 }
+		var key = Array[U8, 4].Zero()
+		key[0] = (rng.NextU64() & 0xFFu64) as U8
+		key[1] = (rng.NextU64() & 0xFFu64) as U8
+		key[2] = (rng.NextU64() & 0xFFu64) as U8
+		key[3] = (rng.NextU64() & 0xFFu64) as U8
+
+		gotSimd.Clear()
+		gotScalar.Clear()
+		let slice = buf[offset..offset + length]
+		MaskSliceInto(gotSimd, slice, key)
+		MaskSliceIntoScalar(gotScalar, slice, key)
+		if !AssertBytesEqual(t, gotSimd, gotScalar, "case " + caseIdx.ToString() + " off=" + offset.ToString() + " len=" + length.ToString()) {
+			return
+		}
+
+		// Double-mask roundtrip must recover original slice bytes.
+		let roundtrip: List[U8] = List[U8].WithCapacity(length)
+		MaskSliceInto(roundtrip, gotSimd.AsSlice(), key)
+		var ri: I64 = 0
+		for ri < length {
+			if roundtrip[ri] != slice[ri] {
+				t.Fail("roundtrip mismatch at case " + caseIdx.ToString() + " idx " + ri.ToString())
+				return
+			}
+			ri += 1
+		}
+
+		// MaskInto with non-zero offset must match scalar.
+		gotSimd.Clear()
+		MaskInto(gotSimd, buf, offset, length, key)
+		if !AssertBytesEqual(t, gotSimd, gotScalar, "MaskInto mismatch case " + caseIdx.ToString()) {
+			return
+		}
+		caseIdx += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("http.Server.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	let port = srv.LocalAddr().port as I64
+	let serverTask = spawn {
+		let result = box "no-request"
+		let serveRes = srv.ServeOneWithWriter((req: http.Request, rw: ^http.ResponseWriter) => {
+			let hijacked = match (*rw).Hijack() {
+				.Ok(h) => h
+				.Err(e) => {
+					*result = "hijack err: " + e.ToString()
+					return
+				}
+			}
+			var wsConn = match AcceptHijacked(hijacked.0, req, hijacked.1) {
+				.Ok(c) => c
+				.Err(e) => {
+					*result = "accept err: " + e
+					return
+				}
+			}
+			wsConn.SetReadTimeoutMs(10000)
+			*result = match wsConn.ReadEvent() {
+				.Ok(.Text(msg)) => {
+					match wsConn.SendText("hijacked:" + msg) {
+						.Ok(_) => "ok"
+						.Err(e) => "send err: " + e
+					}
+				}
+				.Ok(_) => "unexpected event"
+				.Err(e) => "read err: " + e
+			}
+			wsConn.Shutdown()
+		})
+		match serveRes {
+			.Ok(_) => *result
+			.Err(e) => "serve err: " + e.ToString()
+		}
+	}
+
+	var client = match Connect("ws://127.0.0.1:" + port.ToString() + "/hijack") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("client Connect failed: " + e)
+			_ = serverTask.Join()
+			srv.Close()
+			return
+		}
+	}
+	client.SetReadTimeoutMs(10000)
+	match client.SendText("hello") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client SendText failed: " + e)
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "hijacked:hello")
+		.Ok(_) => t.Fail("expected Text event from hijacked ws server")
+		.Err(e) => t.Fail("client ReadEvent failed: " + e)
+	}
+	t.Equal(serverTask.Join(), "ok")
+	client.Shutdown()
+	srv.Close()
 }

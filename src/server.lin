@@ -1,27 +1,35 @@
-//! WebSocket server upgrade handling for plain and TLS transports.
+//! WebSocket server upgrade handling for plain `std.net`, `std.tls`, and hijacked `std.http.Conn` transports.
 
 @file:When(BuildTarget.HAS_NET)
 
 import std.http
 import std.net
 import std.strings
-import tls
+import std.tls
 
-fun SendBadRequestAndClose(stream: net.TcpStream, var transport: Transport) {
-	_ = transport.WriteAll("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes())
-	transport.Close()
-	var st = stream
-	st.Close()
+fun CloseOptStream(stream: ?net.TcpStream) {
+	match stream {
+		.Some(s0) => {
+			var s = s0
+			s.Close()
+		}
+		.None => {}
+	}
 }
 
-fun AcceptUpgradeTransport(stream: net.TcpStream, var transport: Transport, req: http.Request, leftover: List[U8]) -> Conn ! String {
-	let respWire = match UpgradeRequest(req) {
+fun SendBadRequestAndClose(stream: ?net.TcpStream, var transport: Transport) {
+	_ = transport.WriteAll("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes())
+	transport.Close()
+	CloseOptStream(stream)
+}
+
+fun AcceptUpgradeTransport(stream: ?net.TcpStream, var transport: Transport, req: http.Request, leftover: List[U8], subprotocol: String) -> Conn ! String {
+	let respWire = match UpgradeRequestWithProtocol(req, subprotocol) {
 		.Ok(w) => w
 		.Err(e) => {
 			_ = transport.WriteAll("HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes())
 			transport.Close()
-			var st = stream
-			st.Close()
+			CloseOptStream(stream)
 			return .Err(e)
 		}
 	}
@@ -29,8 +37,7 @@ fun AcceptUpgradeTransport(stream: net.TcpStream, var transport: Transport, req:
 		.Ok(_) => {}
 		.Err(e) => {
 			transport.Close()
-			var st = stream
-			st.Close()
+			CloseOptStream(stream)
 			return .Err(e.ToString())
 		}
 	}
@@ -52,6 +59,25 @@ fun AcceptUpgradeTransport(stream: net.TcpStream, var transport: Transport, req:
 	})
 }
 
+/// Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
+/// `std.http.Server` via `ResponseWriter.Hijack()`, with optional negotiated `subprotocol`.
+/// `leftover` holds unread bytes returned alongside the hijacked connection (may be empty).
+/// On validation failure writes `400 Bad Request` (with `Sec-WebSocket-Version: 13`), closes `conn`, returns Err.
+@When(BuildTarget.HAS_NET)
+pub fun AcceptHijackedWithProtocol(conn: http.Conn, req: http.Request, leftover: List[U8], subprotocol: String) -> Conn ! String {
+	var transport = Transport.Hijacked(conn)
+	AcceptUpgradeTransport(.None, var transport, req, leftover, subprotocol)
+}
+
+/// Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
+/// `std.http.Server` via `ResponseWriter.Hijack()`. `leftover` holds unread bytes returned
+/// alongside the hijacked connection (may be empty).
+/// On validation failure writes `400 Bad Request` (with `Sec-WebSocket-Version: 13`), closes `conn`, returns Err.
+@When(BuildTarget.HAS_NET)
+pub fun AcceptHijacked(conn: http.Conn, req: http.Request, leftover: List[U8]) -> Conn ! String {
+	AcceptHijackedWithProtocol(conn, req, leftover, "")
+}
+
 /// Completes the RFC 6455 server handshake on an accepted `stream` whose HTTP request head was
 /// already read and parsed by the caller. `leftover` holds bytes read after `\r\n\r\n` (may be empty).
 /// On validation failure writes `400 Bad Request` (with `Sec-WebSocket-Version: 13`), closes `stream`, returns Err.
@@ -60,7 +86,7 @@ pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]
 	var stream = conn
 	_ = stream.SetNoDelay(true)
 	var transport = Transport.Plain(stream)
-	AcceptUpgradeTransport(stream, var transport, req, leftover)
+	AcceptUpgradeTransport(.Some(stream), var transport, req, leftover, "")
 }
 
 fun AcceptWithTransport(stream: net.TcpStream, var transport: Transport) -> Conn ! String {
@@ -75,7 +101,7 @@ fun AcceptWithTransport(stream: net.TcpStream, var transport: Transport) -> Conn
 	}
 	let firstLineEnd = headPair.0.IndexOf("\r\n") ?? -1
 	if firstLineEnd <= 0 || !headPair.0.Slice(0, firstLineEnd).Trim().EndsWith(" HTTP/1.1") {
-		SendBadRequestAndClose(stream, var transport)
+		SendBadRequestAndClose(.Some(stream), var transport)
 		return .Err("ws: expected HTTP/1.1 upgrade request line")
 	}
 	let req = match http.ParseRequest(headPair.0) {
@@ -87,7 +113,7 @@ fun AcceptWithTransport(stream: net.TcpStream, var transport: Transport) -> Conn
 			return .Err(e.ToString())
 		}
 	}
-	AcceptUpgradeTransport(stream, var transport, req, headPair.1)
+	AcceptUpgradeTransport(.Some(stream), var transport, req, headPair.1, "")
 }
 
 /// Upgrades an accepted plain `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
@@ -99,17 +125,19 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! String {
 	AcceptWithTransport(stream, var transport)
 }
 
-/// Performs a TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
+/// Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
 /// WebSocket HTTP upgrade over the encrypted transport.
 @When(BuildTarget.HAS_NET)
 pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.TlsServerConfig) -> Conn ! String {
 	var stream = conn
 	_ = stream.SetNoDelay(true)
-	let tlsStream = match tls.TlsServer.Accept(stream, serverConfig) {
+	let tlsStream = match tls.TlsStream.AcceptWith(stream, serverConfig) {
 		.Ok(s) => s
 		.Err(e) => {
 			stream.Close()
-			return .Err(e)
+			let msg = e.ToString()
+			if msg.StartsWith("tls:") { return .Err(msg) }
+			return .Err("tls: " + msg)
 		}
 	}
 	var transport = Transport.Tls(tlsStream)

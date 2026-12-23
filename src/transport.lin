@@ -1,20 +1,23 @@
-//! Unified `Plain | Tls` WebSocket transport over `std.net.TcpStream` and `tls.TlsStream`.
+//! Unified `Plain | Tls | Hijacked` WebSocket transport over `std.net.TcpStream`, `std.tls.TlsStream`,
+//! and `std.http.Conn`.
 
 @file:When(BuildTarget.HAS_NET)
 
+import std.http
 import std.io
 import std.net
 import std.time
-import tls
+import std.tls
 
 /// Underlying byte transport for a WebSocket connection.
 pub enum Transport {
 	Plain(net.TcpStream)
 	Tls(tls.TlsStream)
+	Hijacked(http.Conn)
 }
 
 def Transport {
-	/// Reads up to `max` bytes, appending plain TCP data directly into `buf` (zero-copy receive path).
+	/// Reads up to `max` bytes, appending directly into `buf` (zero-copy receive path).
 	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
 		if max <= 0 { return .Ok(0) }
 		match *self {
@@ -26,34 +29,29 @@ def Transport {
 			}
 			.Tls(s0) => {
 				var s = s0
-				let chunk = match s.Read(max) {
-					.Ok(c) => c
-					.Err(msg) => {
-						*self = .Tls(s)
-						return .Err(io.IoError.New(.Other, msg))
-					}
-				}
-				let got = chunk.Len()
-				if got > 0 {
-					buf.AppendSlice(chunk.AsSlice())
-				}
+				let res = s.Read(buf, max)
 				*self = .Tls(s)
-				.Ok(got)
+				res
+			}
+			.Hijacked(h0) => {
+				var h = h0
+				let res = h.Read(buf, max)
+				*self = .Hijacked(h)
+				res
 			}
 		}
 	}
 
-	/// Writes all bytes in zero-copy `Slice[U8]` form (plain TCP loops `Write` without allocation).
+	/// Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.TlsStream`, or `std.http.Conn`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		let total = data.Len()
+		if total == 0 { return .Ok(.()) }
+		var off: I64 = 0
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
-				var off: I64 = 0
-				let total = data.Len()
 				for off < total {
-					let chunk = data[off..total]
-					let sent = match tcp.Write(chunk) {
+					let sent = match tcp.Write(data[off..total]) {
 						.Ok(n) => n
 						.Err(e) => {
 							*self = .Plain(tcp)
@@ -71,82 +69,106 @@ def Transport {
 			}
 			.Tls(s0) => {
 				var s = s0
-				let tmp = List[U8].WithCapacity(data.Len())
-				tmp.AppendSlice(data)
-				let res: Unit ! io.IoError = match s.WriteAll(tmp) {
-					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				for off < total {
+					let sent = match s.Write(data[off..total]) {
+						.Ok(n) => n
+						.Err(e) => {
+							*self = .Tls(s)
+							return .Err(e)
+						}
+					}
+					if sent <= 0 {
+						*self = .Tls(s)
+						return .Err(io.IoError.New(.WriteZero, "ws: TLS stream closed during write"))
+					}
+					off += sent
 				}
 				*self = .Tls(s)
-				res
+				.Ok(.())
+			}
+			.Hijacked(h0) => {
+				var h = h0
+				for off < total {
+					let sent = match h.Write(data[off..total]) {
+						.Ok(n) => n
+						.Err(e) => {
+							*self = .Hijacked(h)
+							return .Err(e)
+						}
+					}
+					if sent <= 0 {
+						*self = .Hijacked(h)
+						return .Err(io.IoError.New(.WriteZero, "ws: hijacked connection closed during write"))
+					}
+					off += sent
+				}
+				*self = .Hijacked(h)
+				.Ok(.())
 			}
 		}
 	}
 
-	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers (no copy on plain or TLS).
+	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers.
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
-		match *self {
-			.Plain(tcp0) => {
-				var tcp = tcp0
-				let res = io.WriteAll[net.TcpStream](var tcp, data.AsSlice())
-				*self = .Plain(tcp)
-				res
-			}
-			.Tls(s0) => {
-				var s = s0
-				let res: Unit ! io.IoError = match s.WriteAll(data) {
-					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(io.IoError.New(.Other, msg))
-				}
-				*self = .Tls(s)
-				res
-			}
-		}
+		self.WriteAll(data.AsSlice())
 	}
 
 	/// Zero-copy `io.WriteAll` send path for `String` wire frames.
 	pub fun WriteString(var self, text: String) -> Unit ! io.IoError {
-		if text.Len() == 0 { return .Ok(.()) }
-		match *self {
-			.Plain(tcp0) => {
-				var tcp = tcp0
-				let res = io.WriteAll[net.TcpStream](var tcp, text.Bytes())
-				*self = .Plain(tcp)
-				res
-			}
-			.Tls(s0) => {
-				var s = s0
-				let tmp = StringToBytes(text)
-				let res: Unit ! io.IoError = match s.WriteAll(tmp) {
-					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(io.IoError.New(.Other, msg))
-				}
-				*self = .Tls(s)
-				res
-			}
-		}
+		self.WriteAll(text.Bytes())
 	}
 
-	/// Sets both receive and send socket timeouts in milliseconds (`0` disables) on plain transports.
-	/// TLS timeout values are applied from `ConnectOptions` at handshake; `Conn` also mutates the shared
-	/// underlying TCP socket alias so later `SetReadTimeoutMs`/`SetWriteTimeoutMs` calls take effect.
-	pub fun SetTimeoutMs(var self, ms: I64) {
+	/// Sets the receive timeout in milliseconds (`0` disables).
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		let d = if ms > 0 { time.Duration.FromMillis(ms) } else { time.Duration.Zero() }
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
 				tcp.SetReadTimeout(d)
-				tcp.SetWriteTimeout(d)
 				*self = .Plain(tcp)
 			}
 			.Tls(s0) => {
-				*self = .Tls(s0)
+				var s = s0
+				s.SetReadTimeout(d)
+				*self = .Tls(s)
+			}
+			.Hijacked(h0) => {
+				var h = h0
+				h.SetReadTimeout(d)
+				*self = .Hijacked(h)
 			}
 		}
 	}
 
-	/// Closes the underlying transport (idempotent for both plain TCP and TLS close_notify).
+	/// Sets the send timeout in milliseconds (`0` disables).
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		let d = if ms > 0 { time.Duration.FromMillis(ms) } else { time.Duration.Zero() }
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				tcp.SetWriteTimeout(d)
+				*self = .Plain(tcp)
+			}
+			.Tls(s0) => {
+				var s = s0
+				s.SetWriteTimeout(d)
+				*self = .Tls(s)
+			}
+			.Hijacked(h0) => {
+				var h = h0
+				h.SetWriteTimeout(d)
+				*self = .Hijacked(h)
+			}
+		}
+	}
+
+	/// Sets both receive and send socket timeouts in milliseconds (`0` disables).
+	pub fun SetTimeoutMs(var self, ms: I64) {
+		self.SetReadTimeoutMs(ms)
+		self.SetWriteTimeoutMs(ms)
+	}
+
+	/// Closes the underlying transport (idempotent for plain TCP, TLS `close_notify`, and hijacked HTTP conn).
 	pub fun Close(var self) {
 		match *self {
 			.Plain(tcp0) => {
@@ -159,14 +181,27 @@ def Transport {
 				s.Close()
 				*self = .Tls(s)
 			}
+			.Hijacked(h0) => {
+				var h = h0
+				h.Close()
+				*self = .Hijacked(h)
+			}
 		}
 	}
 
-	/// Returns `true` when this transport is TLS-backed.
+	/// Returns `true` when this transport is directly TLS-backed (`Transport.Tls`).
 	pub fun IsTls(self) -> Bool {
 		match self {
 			.Tls(_) => true
-			.Plain(_) => false
+			_ => false
+		}
+	}
+
+	/// Returns `true` when this transport wraps a hijacked `std.http.Conn`.
+	pub fun IsHijacked(self) -> Bool {
+		match self {
+			.Hijacked(_) => true
+			_ => false
 		}
 	}
 }

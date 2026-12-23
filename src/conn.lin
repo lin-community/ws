@@ -2,7 +2,6 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import core.mem
 import std.http
 import std.io
 import std.net
@@ -115,7 +114,7 @@ fun UnlockWrite(sem: ConnWriteLock) {
 /// A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
 @When(BuildTarget.HAS_NET)
 pub struct Conn {
-	stream: net.TcpStream
+	stream: ?net.TcpStream = .None
 	pub isClient: Bool
 	readBuf: List[U8]
 	readPos: I64
@@ -145,8 +144,13 @@ def Conn {
 				res
 			}
 			.None => {
-				var t = Transport.Plain(self.stream)
-				t.ReadInto(buf, max)
+				match self.stream {
+					.Some(s) => {
+						var t = Transport.Plain(s)
+						t.ReadInto(buf, max)
+					}
+					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
+				}
 			}
 		}
 	}
@@ -160,8 +164,13 @@ def Conn {
 				r
 			}
 			.None => {
-				var t = Transport.Plain(self.stream)
-				t.WriteBytes(data)
+				match self.stream {
+					.Some(s) => {
+						var t = Transport.Plain(s)
+						t.WriteBytes(data)
+					}
+					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
+				}
 			}
 		}
 	}
@@ -175,8 +184,13 @@ def Conn {
 				r
 			}
 			.None => {
-				var t = Transport.Plain(self.stream)
-				t.WriteAll(data)
+				match self.stream {
+					.Some(s) => {
+						var t = Transport.Plain(s)
+						t.WriteAll(data)
+					}
+					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
+				}
 			}
 		}
 	}
@@ -294,13 +308,43 @@ def Conn {
 	/// Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
-		self.stream.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+		match self.transport {
+			.Some(t0) => {
+				var t = t0
+				t.SetReadTimeoutMs(timeoutMs)
+				self.transport = .Some(t)
+			}
+			.None => {}
+		}
+		match self.stream {
+			.Some(s0) => {
+				var s = s0
+				s.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+				self.stream = .Some(s)
+			}
+			.None => {}
+		}
 	}
 
 	/// Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
-		self.stream.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
+		match self.transport {
+			.Some(t0) => {
+				var t = t0
+				t.SetWriteTimeoutMs(timeoutMs)
+				self.transport = .Some(t)
+			}
+			.None => {}
+		}
+		match self.stream {
+			.Some(s0) => {
+				var s = s0
+				s.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
+				self.stream = .Some(s)
+			}
+			.None => {}
+		}
 	}
 
 	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
@@ -320,16 +364,13 @@ def Conn {
 			return
 		}
 		// Head-offset buffer: reclaim the consumed prefix only after enough bytes have been
-		// consumed (or the prefix dominates) with an in-place front compaction that reuses the
-		// existing buffer allocation. Each byte is copied amortized O(1) across the stream.
+		// consumed (or the prefix dominates) using a safe slice copy. Each byte is copied
+		// amortized O(1) across the stream.
 		if pos >= WS_COMPACT_THRESHOLD_BYTES || pos * 2 >= total {
 			let remaining = total - pos
-			fixed (self.readBuf) {
-				unsafe {
-					mem.Move(self.readBuf.AsPtr(), self.readBuf.AsPtr() + pos, remaining)
-					self.readBuf.SetLen(remaining)
-				}
-			}
+			let next: List[U8] = List[U8].WithCapacity(remaining)
+			next.AppendSlice(self.readBuf[pos..total])
+			self.readBuf = next
 			self.readPos = 0
 		}
 	}
@@ -470,7 +511,14 @@ def Conn {
 				}
 				.None => {}
 			}
-			self.stream.Close()
+			match self.stream {
+				.Some(s0) => {
+					var s = s0
+					s.Close()
+					self.stream = .Some(s)
+				}
+				.None => {}
+			}
 		}
 	}
 

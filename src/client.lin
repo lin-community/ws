@@ -1,16 +1,16 @@
-//! WebSocket client connection establishment (`ws://` and `wss://`).
+//! WebSocket client connection establishment (`ws://` and `wss://`) over `std.net` and `std.tls`.
 
 @file:When(BuildTarget.HAS_NET)
 
-import std.http
+import std.crypto
 import std.net
 import std.time
-import tls
+import std.tls
 
 /// Configuration for `ConnectWithOptions`.
 ///
-/// All fields have backward-compatible defaults, so old-style structured literals that only set
-/// pre-TLS fields continue to compile unchanged.
+/// All fields have backward-compatible defaults, so structured literals that only set
+/// a subset of fields continue to compile unchanged.
 pub struct ConnectOptions {
 	/// Subprotocol offered in `Sec-WebSocket-Protocol` (`""` omits the header).
 	pub subprotocol: String = ""
@@ -20,7 +20,7 @@ pub struct ConnectOptions {
 	pub serverName: String = ""
 	/// Disables certificate/hostname verification for `wss://` (default `false`, verification required).
 	pub insecureSkipVerify: Bool = false
-	/// Offers the X25519MLKEM768 post-quantum hybrid group for `wss://` (default `true`).
+	/// Reserved compatibility field from `ws@0.3.x`. `std.tls` uses X25519 TLS 1.3 and ignores this flag.
 	pub enablePostQuantum: Bool = true
 	/// Socket read timeout in milliseconds (`0` leaves the default disabled for plain `ws://`).
 	pub readTimeoutMs: I64 = 0
@@ -53,17 +53,30 @@ fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
 	.Err("ws: connect failed for " + u.host + ":" + u.port.ToString() + ": " + lastErr)
 }
 
-fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsClientConfig ! String {
-	var cfg = tls.TlsClientConfig.Default()
-	cfg.serverName = if opts.serverName != "" { opts.serverName } else { host }
-	cfg.insecureSkipVerify = opts.insecureSkipVerify
-	cfg.enablePostQuantum = opts.enablePostQuantum
-	cfg.readTimeoutMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 30000 }
-	cfg.writeTimeoutMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 30000 }
-	if opts.rootCaPem != "" {
-		try cfg.AddRootCaPem(opts.rootCaPem)
+fun ParseRootCaPem(pem: String) -> List[crypto.X509Cert] ! String {
+	let ders = crypto.PemDecodeAll(pem.Bytes(), "CERTIFICATE")
+	if ders.Len() == 0 {
+		return .Err("tls: no CERTIFICATE block found in rootCaPem")
 	}
-	.Ok(cfg)
+	let roots: List[crypto.X509Cert] = []
+	for der in ders {
+		match crypto.X509Cert.ParseDer(der.AsSlice()) {
+			.Ok(cert) => roots.Push(cert)
+			.Err(e) => return .Err("tls: invalid root CA certificate in rootCaPem: " + e.message)
+		}
+	}
+	.Ok(roots)
+}
+
+fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! String {
+	let verifyName = if opts.serverName != "" { opts.serverName } else { host }
+	let roots: List[crypto.X509Cert] = if opts.rootCaPem != "" { try ParseRootCaPem(opts.rootCaPem) } else { [] }
+	.Ok(tls.TlsConfig{
+		serverName: verifyName
+		alpn: ["http/1.1"]
+		customRoots: roots
+		insecureSkipVerify: opts.insecureSkipVerify
+	})
 }
 
 @When(BuildTarget.HAS_NET)
@@ -72,23 +85,46 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 	let key = try GenerateClientKeySecure()
 	let tcp = try DialWsHost(u, opts.readTimeoutMs)
 	var tcpAlias = tcp
-	if opts.readTimeoutMs > 0 {
-		tcpAlias.SetReadTimeout(time.Duration.FromMillis(opts.readTimeoutMs))
+	let effReadMs = if opts.readTimeoutMs > 0 {
+		opts.readTimeoutMs
+	} else if u.scheme == "wss" {
+		30000
+	} else {
+		0
 	}
-	if opts.writeTimeoutMs > 0 {
-		tcpAlias.SetWriteTimeout(time.Duration.FromMillis(opts.writeTimeoutMs))
+	let effWriteMs = if opts.writeTimeoutMs > 0 {
+		opts.writeTimeoutMs
+	} else if u.scheme == "wss" {
+		30000
+	} else {
+		0
+	}
+	if effReadMs > 0 {
+		tcpAlias.SetReadTimeout(time.Duration.FromMillis(effReadMs))
+	}
+	if effWriteMs > 0 {
+		tcpAlias.SetWriteTimeout(time.Duration.FromMillis(effWriteMs))
 	}
 
 	var transport = if u.scheme == "wss" {
-		let tlsCfg = try ConfigureTlsClient(opts, u.host)
-		let verifyName = if opts.serverName != "" { opts.serverName } else { u.host }
-		let tlsStream = match tls.TlsClient.Handshake(tcp, verifyName, tlsCfg) {
-			.Ok(s) => s
+		let tlsCfg = match ConfigureTlsClient(opts, u.host) {
+			.Ok(c) => c
 			.Err(e) => {
 				tcpAlias.Close()
 				return .Err(e)
 			}
 		}
+		var tlsStream = match tls.TlsStream.ConnectWith(tcp, tlsCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcpAlias.Close()
+				let msg = e.ToString()
+				if msg.StartsWith("tls:") { return .Err(msg) }
+				return .Err("tls: " + msg)
+			}
+		}
+		tlsStream.SetReadTimeout(time.Duration.FromMillis(effReadMs))
+		tlsStream.SetWriteTimeout(time.Duration.FromMillis(effWriteMs))
 		Transport.Tls(tlsStream)
 	} else if u.scheme == "ws" {
 		Transport.Plain(tcp)
@@ -123,7 +159,7 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 		}
 	}
 	.Ok(Conn{
-		stream: tcpAlias
+		stream: .Some(tcpAlias)
 		isClient: true
 		readBuf: headPair.1
 		readPos: 0
