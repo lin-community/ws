@@ -51,6 +51,9 @@ pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 		let k16 = k32.lo
 		dst.Reserve(n)
 		fixed (dst, src) {
+			// SAFETY: `dst.Reserve(n)` ensures capacity >= `oldLen + n` before `SetLen`, `fixed`
+			// pins both buffers, loop guards keep every 32/16-byte SIMD load/store and scalar
+			// tail access in `[0, n)` (`n >= 32`), and all bytes in `dst[oldLen..oldLen+n)` are written.
 			unsafe {
 				dst.SetLen(oldLen + n)
 				let sp = src.AsPtr() as *U8
@@ -77,6 +80,9 @@ pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 		let k16 = MaskKeyU8x16(maskKey)
 		dst.Reserve(n)
 		fixed (dst, src) {
+			// SAFETY: `dst.Reserve(n)` ensures capacity >= `oldLen + n` before `SetLen`, `fixed`
+			// pins both buffers, loop guards keep every 16-byte SIMD load/store and scalar
+			// tail access in `[0, n)` (`n >= 16`), and all bytes in `dst[oldLen..oldLen+n)` are written.
 			unsafe {
 				dst.SetLen(oldLen + n)
 				let sp = src.AsPtr() as *U8
