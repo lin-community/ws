@@ -1,0 +1,10 @@
+import ws
+
+pub fun Main() -> I64 {
+	let payload: List[U8] = [b'h', b'e', b'l', b'l', b'o']
+	let key: Array[U8, 4] = [1u8, 2u8, 3u8, 4u8]
+	let out: List[U8] = []
+	ws.MaskInto(out, payload, 0, payload.Len(), key)
+	Println("masked len=" + out.Len().ToString())
+	0
+}

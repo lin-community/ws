@@ -1,0 +1,126 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
+- `pub enum Event { Text(String) Binary(List[U8]) Ping(List[U8]) Pong(List[U8]) Close(I64, String) }`
+- `pub struct Assembler { pub maxMessageBytes: I64 /* private fields */ }` — RFC 6455 §5.4 stateful message fragmentation assembler with interleaved control-frame support and UTF-8 validation.
+- `pub fun Assembler.New() -> Assembler` — Creates an `Assembler` with `DEFAULT_MAX_PAYLOAD_BYTES` (16 MiB).
+- `pub fun Assembler.WithMaxBytes(maxMessageBytes: I64) -> Assembler` — Creates an `Assembler` with a custom `maxMessageBytes` limit.
+- `pub fun Assembler.IsFragmented(self) -> Bool` — Returns `true` while a fragmented data message is currently mid-reassembly.
+- `pub fun Assembler.Reset(var self)` — Clears any partial fragmented message state.
+- `pub fun Assembler.Feed(var self, frame: Frame) -> Result[Option[Event],String]` — Feeds a decoded `Frame` into the fragmentation state machine:
+- `pub struct ConnectOptions { pub subprotocol: String pub rootCaPem: String pub serverName: String pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Configuration for `ConnectWithOptions`.
+- `pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Result[Conn,String]` — Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
+- `pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String,String]) -> Result[Conn,String]` — Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
+- `pub fun Connect(wsUrl: String) -> Result[Conn,String]` — Connects to a `ws://host[:port][/path]` or `wss://host[:port][/path]` endpoint and performs the RFC 6455 opening handshake.
+- `pub struct Conn { pub isClient: Bool pub maxFrameBytes: I64 pub recvChunkBytes: I64 /* private fields */ }` — A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
+- `pub fun Conn.Headers(self) -> Map[String,String]` — Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
+- `pub fun Conn.Path(self) -> String` — Returns the HTTP request path negotiated during the opening handshake.
+- `pub fun Conn.IsClosed(self) -> Bool` — Returns `true` if the connection has been closed.
+- `pub fun Conn.SetReadTimeoutMs(var self, ms: I64)` — Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
+- `pub fun Conn.SetWriteTimeoutMs(var self, ms: I64)` — Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
+- `pub fun Conn.WithRecvChunkBytes(self, chunkBytes: I64) -> Conn` — Returns a copy of this connection configured with `chunkBytes` socket receive size.
+- `pub fun Conn.SendFrame(var self, frame: Frame) -> Result[Unit,String]` — Encodes and writes a raw `Frame` over the underlying transport without a `String` copy.
+- `pub fun Conn.SendPreEncoded(var self, rawFrame: Slice[U8]) -> Result[Unit,String]` — Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
+- `pub fun Conn.SendPreEncodedBytes(var self, rawFrame: List[U8]) -> Result[Unit,String]` — Zero-copy on both `ws://` and `wss://` (`Transport.WriteBytes`) for owned pre-encoded server frames.
+- `pub fun Conn.SendPreEncodedBatch(var self, frames: Slice[List[U8]]) -> Result[Unit,String]` — Coalesces multiple pre-encoded unmasked frames into `writeBuf` and sends them in a single `WriteBytes` call.
+- `pub fun Conn.SendText(var self, text: String) -> Result[Unit,String]` — Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
+- `pub fun Conn.SendBinarySlice(var self, payload: Slice[U8]) -> Result[Unit,String]` — Sends a `Binary` message from a `Slice[U8]` without copying the caller payload (automatically masked when `self.isClient == true`).
+- `pub fun Conn.SendBinary(var self, payload: List[U8]) -> Result[Unit,String]` — Sends a `Binary` message (automatically masked when `self.isClient == true`).
+- `pub fun Conn.SendPing(var self, payload: List[U8]) -> Result[Unit,String]` — Sends a `Ping` control frame (`<= 125` bytes).
+- `pub fun Conn.SendPong(var self, payload: List[U8]) -> Result[Unit,String]` — Sends a `Pong` control frame (`<= 125` bytes).
+- `pub fun Conn.Close(var self, code: I64, reason: String) -> Result[Unit,String]` — Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
+- `pub fun Conn.Shutdown(var self)` — Immediately closes the underlying transport without sending a close frame.
+- `pub fun Conn.ReadEvent(var self) -> Result[Event,String]` — Reads the next reassembled `Event` from the WebSocket connection:
+- `pub struct Frame { pub fin: Bool pub opcode: Opcode pub masked: Bool pub maskKey: Array[U8,4] pub payload: List[U8] }`
+- `pub fun Frame.New(fin: Bool, opcode: Opcode, payload: List[U8]) -> Frame` — Constructs an unmasked `Frame`.
+- `pub fun Frame.NewMasked(fin: Bool, opcode: Opcode, maskKey: Array[U8,4], payload: List[U8]) -> Frame` — Constructs a masked `Frame` with explicit 4-byte `maskKey`.
+- `pub fun Frame.Text(text: String) -> Frame` — Constructs a single unmasked `Text` frame.
+- `pub fun Frame.TextMasked(text: String, maskKey: Array[U8,4]) -> Frame` — Constructs a single masked `Text` frame.
+- `pub fun Frame.Binary(data: List[U8]) -> Frame` — Constructs a single unmasked `Binary` frame.
+- `pub fun Frame.BinaryMasked(data: List[U8], maskKey: Array[U8,4]) -> Frame` — Constructs a single masked `Binary` frame.
+- `pub fun Frame.Ping(data: List[U8]) -> Frame` — Constructs an unmasked `Ping` control frame.
+- `pub fun Frame.Pong(data: List[U8]) -> Frame` — Constructs an unmasked `Pong` control frame.
+- `pub fun Frame.EmptyClose() -> Frame` — Constructs an empty-body `Close` control frame.
+- `pub fun Frame.Close(code: I64, reason: String) -> Result[Frame,String]` — Constructs a `Close` control frame with 2-byte big-endian `code` and UTF-8 `reason`.
+- `pub fun BuildClosePayload(code: I64, reason: String) -> Result[List[U8],String]` — Validates and builds a RFC 6455 Close control frame payload (`2-byte code + UTF-8 reason`).
+- `pub fun BuildCloseReplyPayload(code: I64) -> List[U8]` — Builds the 2-byte echo payload for a Close reply, or an empty payload for no-status/invalid codes.
+- `pub fun EncodeFrameHeader(frame: Frame) -> Result[List[U8],String]` — Validates `frame` and encodes only its wire header (FIN/RSV/opcode, length, and mask key if masked).
+- `pub fun EncodeFramePayload(frame: Frame) -> List[U8]` — Returns the RFC 6455 wire payload bytes for `frame` (masked copy when `frame.masked`, otherwise `frame.payload`).
+- `pub fun EncodeSliceInto(dst: List[U8], fin: Bool, opcode: Opcode, masked: Bool, maskKey: Array[U8,4], payload: Slice[U8]) -> Result[Unit,String]` — Validates and appends an RFC 6455 wire frame for `payload` into `dst` without intermediate payload allocation.
+- `pub fun EncodeFrameInto(dst: List[U8], frame: Frame) -> Result[Unit,String]` — Validates and appends `frame` encoded as RFC 6455 wire bytes into `dst`.
+- `pub fun EncodeServerFrameInto(dst: List[U8], opcode: Opcode, payload: Slice[U8]) -> Result[Unit,String]` — Encodes an unmasked server-to-client frame into `dst` for zero-alloc multi-client broadcast.
+- `pub fun EncodeFrame(frame: Frame) -> Result[List[U8],String]` — Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
+- `pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[AnonPos(Frame,I64)],String]` — Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
+- `pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[AnonPos(Frame,I64)],String]` — Incrementally parses a single RFC 6455 frame from `buf`:
+- `pub fun Sha1Bytes(data: String) -> List[U8]` — Computes the 20-byte FIPS 180-4 SHA-1 digest of arbitrary-length `data`.
+- `pub fun Sha1Hex(data: String) -> String` — Computes the lowercase hexadecimal SHA-1 digest of `data`.
+- `pub fun ComputeAcceptKey(clientKey: String) -> Result[String,String]` — Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
+- `pub fun GenerateClientKey(var rng: rand.Rng) -> String` — Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
+- `pub fun GenerateClientKeySecure() -> Result[String,String]` — Generates a cryptographically secure 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key`
+- `pub fun BuildClientHandshake(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String,String]) -> String` — Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
+- `pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Result[Map[String,String],String]` — Validates an RFC 6455 §4.1 server `101 Switching Protocols` response against `expectedKey`,
+- `pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> Result[String,String]` — Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
+- `pub fun UpgradeRequest(req: http.Request) -> Result[String,String]` — Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
+- `pub struct WsUrl { pub scheme: String pub host: String pub port: I64 pub path: String pub hostHeader: String }` — Parsed WebSocket endpoint URL (`ws://` or `wss://`).
+- `pub fun ParseWsUrl(wsUrl: String) -> Result[WsUrl,String]` — Parses a `ws://` or `wss://` URI per RFC 6455 §3 (rejecting `#fragment` components).
+- `pub fun MaskSliceIntoScalar(dst: List[U8], src: Slice[U8], maskKey: Array[U8,4])` — Scalar reference implementation appending `src` XOR-masked with `maskKey` into `dst`.
+- `pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8,4])` — Appends `src` XOR-masked with `maskKey` into `dst` using `core.simd.{U8x32, U8x16}`
+- `pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8,4])` — Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
+- `pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8,4]) -> List[U8]` — Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
+- `pub fun ApplyMask(payload: List[U8], maskKey: Array[U8,4]) -> List[U8]` — Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
+- `pub fun GenerateMaskKeySecure() -> Result[Array[U8,4],String]` [HAS_THREADS] — Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
+- `pub fun AcceptHijackedWithProtocol(conn: http.Conn, req: http.Request, leftover: List[U8], subprotocol: String) -> Result[Conn,String]` — Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
+- `pub fun AcceptHijacked(conn: http.Conn, req: http.Request, leftover: List[U8]) -> Result[Conn,String]` — Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
+- `pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]) -> Result[Conn,String]` — Completes the RFC 6455 server handshake on an accepted `stream` whose HTTP request head was
+- `pub fun AcceptStream(conn: net.TcpStream) -> Result[Conn,String]` — Upgrades an accepted plain `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
+- `pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.TlsServerConfig) -> Result[Conn,String]` — Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) Hijacked(http.Conn) }` — Underlying byte transport for a WebSocket connection.
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Reads up to `max` bytes, appending directly into `buf` (zero-copy receive path).
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.TlsStream`, or `std.http.Conn`.
+- `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,io.IoError]` — Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers.
+- `pub fun Transport.WriteString(var self, text: String) -> Result[Unit,io.IoError]` — Zero-copy `io.WriteAll` send path for `String` wire frames.
+- `pub fun Transport.SetReadTimeoutMs(var self, ms: I64)` — Sets the receive timeout in milliseconds (`0` disables).
+- `pub fun Transport.SetWriteTimeoutMs(var self, ms: I64)` — Sets the send timeout in milliseconds (`0` disables).
+- `pub fun Transport.SetTimeoutMs(var self, ms: I64)` — Sets both receive and send socket timeouts in milliseconds (`0` disables).
+- `pub fun Transport.Close(var self)` — Closes the underlying transport (idempotent for plain TCP, TLS `close_notify`, and hijacked HTTP conn).
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport is directly TLS-backed (`Transport.Tls`).
+- `pub fun Transport.IsHijacked(self) -> Bool` — Returns `true` when this transport wraps a hijacked `std.http.Conn`.
+- `pub const WS_GUID: String` — RFC 6455 §4.2.2 globally unique identifier concatenated with `Sec-WebSocket-Key`.
+- `pub const ERR_READ_TIMEOUT: String` — Error returned by `Conn.ReadEvent` when the underlying socket read times out.
+- `pub const DEFAULT_MAX_PAYLOAD_BYTES: I64` — Default maximum frame / reassembled message payload size (16 MiB).
+- `pub const NORMAL_CLOSURE: I64` — Top-level RFC 6455 §7.4.1 status code constants (aliases of `CloseCode.*`).
+- `pub const GOING_AWAY: I64` — Top-level RFC 6455 §7.4.1 status code constants (aliases of `CloseCode.*`).
+- `pub const PROTOCOL_ERROR: I64` — Top-level RFC 6455 §7.4.1 status code constants (aliases of `CloseCode.*`).
+- `pub const UNSUPPORTED_DATA: I64` — Top-level RFC 6455 §7.4.1 status code constants (aliases of `CloseCode.*`).
+- `pub const INVALID_PAYLOAD: I64`
+- `pub const POLICY_VIOLATION: I64`
+- `pub const MESSAGE_TOO_BIG: I64`
+- `pub const INTERNAL_ERROR: I64`
+- `pub struct CloseCode {}` — RFC 6455 §7.4.1 WebSocket close status codes and wire validation helpers.
+- `pub fun CloseCode.IsValidWireCode(code: I64) -> Bool` — Returns `true` if `code` is permitted to appear on the wire in a Close control frame per RFC 6455 §7.4.
+- `pub enum Opcode { Continuation Text Binary Close Ping Pong }` — RFC 6455 §5.2 4-bit WebSocket frame opcode.
+- `pub fun Opcode.FromByte(raw: U8) -> Option[Opcode]` — Decodes a 4-bit raw opcode value (`0x0..0xF`), returning `.None` for reserved opcodes.
+- `pub fun Opcode.ToByte(self) -> U8` — Encodes this opcode into its 4-bit wire value.
+- `pub fun Opcode.IsControl(self) -> Bool` — Returns `true` if this is a control frame opcode (`Close`, `Ping`, or `Pong`).
+- `pub fun Opcode.IsData(self) -> Bool` — Returns `true` if this is an initial data frame opcode (`Text` or `Binary`).
+- `pub const DEFAULT_RECV_CHUNK_BYTES: I64` — Default socket receive chunk size for WebSocket connections (bytes).
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts a `String` into a fresh `List[U8]` byte buffer.
+- `pub fun AppendStringBytes(dst: List[U8], s: String)` — Appends raw bytes of `s` to `dst`.
+- `pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String` — Converts `bytes[start..end]` into a `String`.
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Converts a `List[U8]` byte buffer into a `String`.
+- `pub fun IsValidUtf8(bytes: List[U8]) -> Bool` — Strictly validates `bytes` against RFC 3629 UTF-8 (rejecting overlong sequences, surrogates, and `> U+10FFFF`).
+
