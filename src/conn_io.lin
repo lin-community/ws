@@ -70,7 +70,7 @@ def Conn {
 	}
 
 	fun SendSliceInternal(var self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! String {
-		if self.closed { return .Err("ws: connection is closed") }
+		if self.IsClosed() { return .Err("ws: connection is closed") }
 		LockWrite(self.writeSem)
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
@@ -176,7 +176,45 @@ def Conn {
 
 	/// Returns `true` if the connection has been closed.
 	pub fun IsClosed(self) -> Bool {
-		self.closed
+		match self.writeState {
+			.Some(st) => st.closed.Load()
+			.None => self.closed
+		}
+	}
+
+	fun IsCloseSent(self) -> Bool {
+		match self.writeState {
+			.Some(st) => st.closeSent.Load()
+			.None => self.closeSent
+		}
+	}
+
+	/// Splits a Plain TCP connection into an independent reader (`Conn`) and writer (`ConnWriter`)
+	/// safe for concurrent blocking read + write coroutines (`0` `--race` data races).
+	/// Returns `.Err` for `Transport.Tls` (TLS `Read`/`Write` both mutate `TlsStream` state).
+	pub fun SplitPlain(self) -> ConnWriter ! String {
+		if self.IsClosed() { return .Err("ws: connection is closed") }
+		let st = match self.writeState {
+			.Some(s) => s
+			.None => return .Err("ws: connection lacks shared state for SplitPlain")
+		}
+		let tcp = match self.transport {
+			.Some(.Plain(s)) => s
+			.Some(.Tls(_)) => return .Err("ws: SplitPlain is not supported for TLS connections")
+			.Some(.Hijacked(_)) => return .Err("ws: SplitPlain is not supported for hijacked HTTP connections")
+			.None => {
+				match self.stream {
+					.Some(s) => s
+					.None => return .Err("ws: connection has no underlying TCP stream")
+				}
+			}
+		}
+		.Ok(ConnWriter{
+			stream: tcp
+			isClient: self.isClient
+			writeSem: self.writeSem
+			writeState: st
+		})
 	}
 
 	/// Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
@@ -263,7 +301,7 @@ def Conn {
 		if self.isClient {
 			return .Err("ws: SendPreEncoded is only valid on server connections")
 		}
-		if self.closed { return .Err("ws: connection is closed") }
+		if self.IsClosed() { return .Err("ws: connection is closed") }
 		if rawFrame.Len() == 0 { return .Ok(.()) }
 		try ValidateRawServerFrame(rawFrame)
 		LockWrite(self.writeSem)
@@ -283,7 +321,7 @@ def Conn {
 		if self.isClient {
 			return .Err("ws: SendPreEncoded is only valid on server connections")
 		}
-		if self.closed { return .Err("ws: connection is closed") }
+		if self.IsClosed() { return .Err("ws: connection is closed") }
 		if rawFrame.Len() == 0 { return .Ok(.()) }
 		try ValidateRawServerFrame(rawFrame.AsSlice())
 		LockWrite(self.writeSem)
@@ -303,7 +341,7 @@ def Conn {
 		if self.isClient {
 			return .Err("ws: SendPreEncoded is only valid on server connections")
 		}
-		if self.closed { return .Err("ws: connection is closed") }
+		if self.IsClosed() { return .Err("ws: connection is closed") }
 		let count = frames.Len()
 		if count == 0 { return .Ok(.()) }
 		var fi: I64 = 0
@@ -331,8 +369,15 @@ def Conn {
 	}
 
 	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
-		if self.closed || self.closeSent { return .Ok(.()) }
-		self.closeSent = true
+		match self.writeState {
+			.Some(st) => {
+				if st.closed.Load() || st.closeSent.Swap(true) { return .Ok(.()) }
+			}
+			.None => {
+				if self.closed || self.closeSent { return .Ok(.()) }
+				self.closeSent = true
+			}
+		}
 		self.SendSliceInternal(true, .Close, self.isClient, Array[U8, 4].Zero(), true, payload.AsSlice())
 	}
 
@@ -375,8 +420,18 @@ def Conn {
 	/// Immediately closes the underlying transport without sending a close frame.
 
 	pub fun Shutdown(var self) {
-		if !self.closed {
-			self.closed = true
+		let shouldClose = match self.writeState {
+			.Some(st) => !st.closed.Swap(true)
+			.None => {
+				if self.closed {
+					false
+				} else {
+					self.closed = true
+					true
+				}
+			}
+		}
+		if shouldClose {
 			match self.transport {
 				.Some(t0) => {
 					var t = t0
@@ -397,7 +452,7 @@ def Conn {
 	}
 
 	fun FailProtocol(var self, err: String) {
-		if !self.closed && !self.closeSent {
+		if !self.IsClosed() && !self.IsCloseSent() {
 			let code = if err.Contains("UTF-8") {
 				CloseCode.INVALID_PAYLOAD
 			} else if err.Contains("max") {
@@ -416,7 +471,7 @@ def Conn {
 	/// - Automatically echoes a `Close` response frame and closes the underlying stream on peer `Close`.
 
 	pub fun ReadEvent(var self) -> Event ! String {
-		if self.closed { return .Err("ws: connection is closed") }
+		if self.IsClosed() { return .Err("ws: connection is closed") }
 		for {
 			let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
 				.Ok(v) => v
@@ -440,7 +495,7 @@ def Conn {
 					if let .Some(ev) = maybeEv {
 						match ev {
 							.Ping(data) => {
-								if !self.closeSent {
+								if !self.IsCloseSent() {
 									match self.SendPong(data) {
 										.Ok(_) => {}
 										.Err(e) => {
@@ -452,7 +507,7 @@ def Conn {
 								return .Ok(Event.Ping(data))
 							}
 							.Close(code, reason) => {
-								if !self.closeSent {
+								if !self.IsCloseSent() {
 									let replyPayload = BuildCloseReplyPayload(code)
 									_ = self.SendCloseOnce(replyPayload)
 								}

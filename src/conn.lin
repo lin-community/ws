@@ -2,6 +2,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.atomic
 import std.http
 import std.io
 import std.net
@@ -17,11 +18,19 @@ struct ConnWriteState {
 	writeBuf: List[U8]
 	maskPool: List[U8]
 	maskPoolPos: I64
+	closed: atomic.Bool
+	closeSent: atomic.Bool
 }
 
 @When(BuildTarget.HAS_NET)
 fun NewConnWriteState() -> ^ConnWriteState {
-	box ConnWriteState{ writeBuf: []; maskPool: []; maskPoolPos: 0 }
+	box ConnWriteState{
+		writeBuf: []
+		maskPool: []
+		maskPoolPos: 0
+		closed: atomic.Bool.New(false)
+		closeSent: atomic.Bool.New(false)
+	}
 }
 
 @When(BuildTarget.HAS_NET)
@@ -128,7 +137,115 @@ pub struct Conn {
 	writeSem: ConnWriteLock
 	/// Optional unified transport; legacy plain-TCP struct literals leave this `.None` and fall back to `stream`.
 	transport: ?Transport = .None
-	/// Optional heap-boxed write buffer and CSPRNG masking-key pool protected by `writeSem`.
+	/// Optional heap-boxed write buffer, atomic close flags, and CSPRNG masking-key pool protected by `writeSem`.
 	/// Legacy struct literals leave this `.None` and fall back to per-call scratch buffers.
 	writeState: ?^ConnWriteState = .None
+}
+
+/// Independent write handle for a Plain TCP `Conn`, returned by `Conn.SplitPlain()`.
+/// Shares atomic `closed`/`closeSent` flags, `writeSem`, and `writeState` with its paired
+/// reader `Conn` for zero-race full-duplex blocking read + write coroutines.
+@When(BuildTarget.HAS_NET)
+pub struct ConnWriter {
+	stream: net.TcpStream
+	isClient: Bool
+	writeSem: ConnWriteLock
+	writeState: ^ConnWriteState
+}
+
+@When(BuildTarget.HAS_NET)
+def ConnWriter {
+	fun WritePlainListLocked(self, data: List[U8]) -> Unit ! io.IoError {
+		var t = Transport.Plain(self.stream)
+		t.WriteBytes(data)
+	}
+
+	fun WritePlainSliceLocked(self, data: Slice[U8]) -> Unit ! io.IoError {
+		var t = Transport.Plain(self.stream)
+		t.WriteAll(data)
+	}
+
+	fun SendSlicePlain(self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! String {
+		if self.writeState.closed.Load() { return .Err("ws: connection is closed") }
+		LockWrite(self.writeSem)
+		var maskKey = explicitMaskKey
+		if useConnMask && masked {
+			maskKey = match NextMaskKeyFromState(self.writeState) {
+				.Ok(k) => k
+				.Err(e) => {
+					UnlockWrite(self.writeSem)
+					return .Err(e)
+				}
+			}
+		}
+		self.writeState.writeBuf.Clear()
+		if let .Err(e) = EncodeSliceInto(self.writeState.writeBuf, fin, opcode, masked, maskKey, payload) {
+			self.writeState.writeBuf.Clear()
+			UnlockWrite(self.writeSem)
+			return .Err(e)
+		}
+		let writeRes = self.WritePlainListLocked(self.writeState.writeBuf)
+		self.writeState.writeBuf.Clear()
+		MaybeShrinkWriteBuf(self.writeState)
+		UnlockWrite(self.writeSem)
+		match writeRes {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.Shutdown()
+				.Err(e.ToString())
+			}
+		}
+	}
+
+	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
+	pub fun SendText(self, text: String) -> Unit ! String {
+		if !text.IsValidUtf8() {
+			return .Err("ws: SendText payload must be valid UTF-8")
+		}
+		self.SendSlicePlain(true, .Text, self.isClient, Array[U8, 4].Zero(), true, text.Bytes())
+	}
+
+	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
+	pub fun SendBinary(self, data: List[U8]) -> Unit ! String {
+		self.SendSlicePlain(true, .Binary, self.isClient, Array[U8, 4].Zero(), true, data.AsSlice())
+	}
+
+	/// Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
+	pub fun SendPreEncoded(self, rawFrame: Slice[U8]) -> Unit ! String {
+		if self.isClient {
+			return .Err("ws: SendPreEncoded is only valid on server connections")
+		}
+		if self.writeState.closed.Load() { return .Err("ws: connection is closed") }
+		if rawFrame.Len() == 0 { return .Ok(.()) }
+		try ValidateRawServerFrame(rawFrame)
+		LockWrite(self.writeSem)
+		let writeRes = self.WritePlainSliceLocked(rawFrame)
+		UnlockWrite(self.writeSem)
+		match writeRes {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.Shutdown()
+				.Err(e.ToString())
+			}
+		}
+	}
+
+	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then shuts down the socket.
+	pub fun Close(self, code: I64, reason: String) -> Unit ! String {
+		let unmaskedClose = try Frame.Close(code, reason)
+		var res: Unit ! String = .Ok(.())
+		if !self.writeState.closed.Load() && !self.writeState.closeSent.Swap(true) {
+			res = self.SendSlicePlain(true, .Close, self.isClient, Array[U8, 4].Zero(), true, unmaskedClose.payload.AsSlice())
+		}
+		self.Shutdown()
+		res
+	}
+
+	/// Immediately closes the underlying TCP socket without sending a close frame, unblocking any concurrent reader.
+	pub fun Shutdown(self) {
+		if !self.writeState.closed.Swap(true) {
+			var s = self.stream
+			s.Close()
+		}
+	}
 }

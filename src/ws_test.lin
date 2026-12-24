@@ -3585,3 +3585,529 @@ fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 	client.Shutdown()
 	srv.Close()
 }
+
+@Test
+fun TestMaskInPlaceMatchesScalarAndRoundTrips(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 3, 15, 16, 17, 31, 32, 33, 4096, 65536]
+	let starts: List[I64] = [0, 1, 3, 7, 15]
+	let key: Array[U8, 4] = [0xA5u8, 0x3Cu8, 0x91u8, 0x7Eu8]
+
+	for n in lengths {
+		for s in starts {
+			let total = s + n + 9
+			let orig: List[U8] = List[U8].WithCapacity(total)
+			let buf: List[U8] = List[U8].WithCapacity(total)
+			var i: I64 = 0
+			for i < total {
+				let v = (i * 37 + n + s * 3 & 0xFF) as U8
+				orig.Push(v)
+				buf.Push(v)
+				i += 1
+			}
+			let expected: List[U8] = List[U8].WithCapacity(n)
+			MaskSliceIntoScalar(expected, orig[s..s + n], key)
+
+			MaskInPlace(buf, s, n, key)
+			// Guard bytes before `s` and after `s + n` must remain untouched.
+			var p: I64 = 0
+			for p < s {
+				if buf[p] != orig[p] {
+					t.Fail("prefix guard mutated len=" + n.ToString() + " start=" + s.ToString())
+					return
+				}
+				p += 1
+			}
+			var q: I64 = 0
+			for q < n {
+				if buf[s + q] != expected[q] {
+					t.Fail("masked byte mismatch len=" + n.ToString() + " start=" + s.ToString() + " idx=" + q.ToString())
+					return
+				}
+				q += 1
+			}
+			var r: I64 = s + n
+			for r < total {
+				if buf[r] != orig[r] {
+					t.Fail("suffix guard mutated len=" + n.ToString() + " start=" + s.ToString())
+					return
+				}
+				r += 1
+			}
+
+			// Second in-place XOR restores original bytes exactly.
+			MaskInPlace(buf, s, n, key)
+			if !AssertBytesEqual(t, buf, orig, "MaskInPlace roundtrip len=" + n.ToString() + " start=" + s.ToString()) {
+				return
+			}
+		}
+	}
+
+	// Edge clamping: count <= 0, start >= len, count > avail, start < 0.
+	let edge: List[U8] = [10u8, 20u8, 30u8, 40u8, 50u8]
+	let edgeOrig = CloneBytes(edge)
+	MaskInPlace(edge, 0, 0, key)
+	MaskInPlace(edge, 0, -5, key)
+	MaskInPlace(edge, 5, 10, key)
+	MaskInPlace(edge, 99, 10, key)
+	_ = AssertBytesEqual(t, edge, edgeOrig, "MaskInPlace no-op edge cases")
+
+	let clamped: List[U8] = CloneBytes(edgeOrig)
+	MaskInPlace(clamped, 3, 100, key)
+	t.Equal(clamped[0], edgeOrig[0])
+	t.Equal(clamped[1], edgeOrig[1])
+	t.Equal(clamped[2], edgeOrig[2])
+	t.Equal(clamped[3], edgeOrig[3] ^ key[0])
+	t.Equal(clamped[4], edgeOrig[4] ^ key[1])
+
+	let negStart: List[U8] = CloneBytes(edgeOrig)
+	MaskInPlace(negStart, -3, 2, key)
+	t.Equal(negStart[0], edgeOrig[0] ^ key[0])
+	t.Equal(negStart[1], edgeOrig[1] ^ key[1])
+	t.Equal(negStart[2], edgeOrig[2])
+}
+
+@Test
+fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
+	let key: Array[U8, 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+	let p1: List[U8] = StringToBytes("hello")
+	let p2: List[U8] = List[U8].WithCapacity(300)
+	var pi: I64 = 0
+	for pi < 300 {
+		p2.Push((pi & 0xFF) as U8)
+		pi += 1
+	}
+
+	// Build sticky buffer with two masked client frames back-to-back.
+	let wire: List[U8] = []
+	match EncodeSliceInto(wire, true, .Text, true, key, p1.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode p1 failed: " + e)
+			return
+		}
+	}
+	let firstFrameLen = wire.Len()
+	match EncodeSliceInto(wire, true, .Binary, true, key, p2.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("encode p2 failed: " + e)
+			return
+		}
+	}
+
+	// Partial prefixes must return .None and leave dst untouched.
+	let dst: List[U8] = List[U8].WithCapacity(512)
+	var cut: I64 = 0
+	for cut < firstFrameLen {
+		match DecodeFrameInto(dst, wire[0..cut], 0, true, 1024) {
+			.Ok(.None) => t.Equal(dst.Len(), 0)
+			.Ok(.Some(_)) => {
+				t.Fail("expected .None for partial frame cut=" + cut.ToString())
+				return
+			}
+			.Err(e) => {
+				t.Fail("unexpected error for partial frame cut=" + cut.ToString() + ": " + e)
+				return
+			}
+		}
+		cut += 1
+	}
+
+	// Header-only decode exposes payloadOffset and totalLen even when payload bytes are incomplete.
+	match DecodeFrameHeader(wire[0..6], 0, true, 1024) {
+		.Ok(.Some(hdr)) => {
+			t.Equal(hdr.fin, true)
+			t.Equal(hdr.masked, true)
+			t.Equal(hdr.payloadOffset, 6)
+			t.Equal(hdr.payloadLen, 5)
+			t.Equal(hdr.totalLen, 11)
+		}
+		.Ok(.None) => t.Fail("expected FrameHeader once header+maskKey are present")
+		.Err(e) => t.Fail("unexpected DecodeFrameHeader err: " + e)
+	}
+
+	// Decode both sticky frames sequentially reusing dst.
+	var off: I64 = 0
+	match DecodeFrameInto(dst, wire.AsSlice(), off, true, 1024) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.0.payloadLen, 5)
+			t.Assert(pair.0.opcode == .Text, "expected Text opcode")
+			t.Equal(BytesToString(dst), "hello")
+			off = pair.1
+		}
+		.Ok(.None) => {
+			t.Fail("expected first sticky frame")
+			return
+		}
+		.Err(e) => {
+			t.Fail("decode first sticky frame err: " + e)
+			return
+		}
+	}
+	dst.Clear()
+	match DecodeFrameInto(dst, wire.AsSlice(), off, true, 1024) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.0.payloadLen, 300)
+			t.Assert(pair.0.opcode == .Binary, "expected Binary opcode")
+			_ = AssertBytesEqual(t, dst, p2, "second sticky frame payload")
+			t.Equal(pair.1, wire.Len())
+		}
+		.Ok(.None) => t.Fail("expected second sticky frame")
+		.Err(e) => t.Fail("decode second sticky frame err: " + e)
+	}
+
+	// Exceeding maxPayloadBytes returns .Err and leaves dst untouched.
+	dst.Clear()
+	match DecodeFrameInto(dst, wire.AsSlice(), 0, true, 4) {
+		.Err(_) => t.Equal(dst.Len(), 0)
+		_ => t.Fail("expected maxPayloadBytes error")
+	}
+
+	// Unmasked client frame rejected.
+	let unmasked: List[U8] = [0x81u8, 0x01u8, b'a']
+	match DecodeFrameInto(dst, unmasked.AsSlice(), 0, true, 1024) {
+		.Err(_) => t.Equal(dst.Len(), 0)
+		_ => t.Fail("expected unmasked client frame error")
+	}
+
+	// Non-minimal 16-bit length encoding rejected.
+	let nonMinimal16: List[U8] = [0x82u8, 0xFEu8, 0x00u8, 0x7Du8, 0u8, 0u8, 0u8, 0u8]
+	match DecodeFrameInto(dst, nonMinimal16.AsSlice(), 0, true, 1024) {
+		.Err(_) => t.Equal(dst.Len(), 0)
+		_ => t.Fail("expected non-minimal 16-bit length error")
+	}
+
+	// Non-zero RSV bits rejected.
+	let badRsv: List[U8] = [0xC1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+	match DecodeFrameInto(dst, badRsv.AsSlice(), 0, true, 1024) {
+		.Err(_) => t.Equal(dst.Len(), 0)
+		_ => t.Fail("expected non-zero RSV error")
+	}
+
+	// Invalid 1-byte close frame payload rejected and leaves dst empty.
+	let badClose: List[U8] = [0x88u8, 0x81u8, 0u8, 0u8, 0u8, 0u8, 0x03u8]
+	match DecodeFrameInto(dst, badClose.AsSlice(), 0, true, 1024) {
+		.Err(_) => t.Equal(dst.Len(), 0)
+		_ => t.Fail("expected invalid 1-byte close payload error")
+	}
+
+	// Unmasked server frame decodes cleanly into dst.
+	let srvWire: List[U8] = []
+	_ = EncodeServerFrameInto(srvWire, .Binary, p2.AsSlice())
+	dst.Clear()
+	match DecodeFrameInto(dst, srvWire.AsSlice(), 0, false, 1024) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.0.masked, false)
+			t.Equal(pair.0.payloadLen, 300)
+			_ = AssertBytesEqual(t, dst, p2, "unmasked server frame decode")
+		}
+		_ => t.Fail("expected unmasked server frame decode to succeed")
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
+	let badVal: Map[String, String] = ["X-Test": "ok\r\nInjected: 1"]
+	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badVal }) {
+		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected CRLF error, got: " + e)
+		.Ok(c) => {
+			var cc = c
+			cc.Shutdown()
+			t.Fail("expected CRLF header value to be rejected")
+		}
+	}
+	let badName: Map[String, String] = ["X-Bad\nName": "v"]
+	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badName }) {
+		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected CRLF header name error, got: " + e)
+		.Ok(c) => {
+			var cc = c
+			cc.Shutdown()
+			t.Fail("expected CRLF header name to be rejected")
+		}
+	}
+	let badNul: Map[String, String] = ["X-Nul": "a\0b"]
+	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badNul }) {
+		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected NUL header value error, got: " + e)
+		.Ok(c) => {
+			var cc = c
+			cc.Shutdown()
+			t.Fail("expected NUL header value to be rejected")
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
+	let pair = BuildTestSelfSignedTlsConfig()
+	var srvCfg = pair.0
+	let certPem = pair.1
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		var conn = match AcceptStreamTls(tcp, srvCfg) {
+			.Ok(c) => c
+			.Err(e) => return "tls accept err: " + e
+		}
+		var auth = ""
+		var custom = ""
+		for hk, hv in conn.Headers() {
+			let lk = hk.Trim().ToAsciiLower()
+			if lk == "authorization" { auth = hv }
+			if lk == "x-custom-token" { custom = hv }
+		}
+		let res = if auth == "Bearer tok123" && custom == "lin-ws" {
+			match conn.SendText("headers-ok") {
+				.Ok(_) => "ok"
+				.Err(e) => "send err: " + e
+			}
+		} else {
+			"missing headers auth=" + auth + " custom=" + custom
+		}
+		conn.Shutdown()
+		res
+	}
+
+	let hdrs: Map[String, String] = ["Authorization": "Bearer tok123", "X-Custom-Token": "lin-ws"]
+	let opts = ConnectOptions{
+		serverName: "localhost"
+		rootCaPem: certPem
+		headers: hdrs
+		readTimeoutMs: 10000
+	}
+	var client = match ConnectWithOptions("wss://127.0.0.1:" + port.ToString() + "/hdr", opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("wss ConnectWithOptions with headers failed: " + e)
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "headers-ok")
+		.Ok(_) => t.Fail("expected headers-ok text event")
+		.Err(e) => t.Fail("client ReadEvent failed: " + e + " server=" + serverTask.Join())
+	}
+	client.Shutdown()
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let count: I64 = 120
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		let srvConn = match AcceptStream(tcp) {
+			.Ok(c) => c
+			.Err(e) => return "upgrade err: " + e
+		}
+		let srvWriter = match srvConn.SplitPlain() {
+			.Ok(w) => w
+			.Err(e) => return "split err: " + e
+		}
+		let reader = spawn {
+			var r = srvConn
+			var got: I64 = 0
+			for got < count {
+				match r.ReadEvent() {
+					.Ok(.Text(_)) => got += 1
+					.Ok(.Binary(_)) => got += 1
+					.Ok(_) => {}
+					.Err(e) => return "srv read err at " + got.ToString() + ": " + e
+				}
+			}
+			"ok"
+		}
+		let writer = spawn {
+			var i: I64 = 0
+			for i < count {
+				if i % 3 == 0 {
+					let frame: List[U8] = []
+					if let .Err(e) = EncodeServerFrameInto(frame, .Text, ("s:" + i.ToString()).Bytes()) {
+						return "encode err: " + e
+					}
+					if let .Err(e) = srvWriter.SendPreEncoded(frame.AsSlice()) {
+						return "preencoded err: " + e
+					}
+				} else if i % 3 == 1 {
+					if let .Err(e) = srvWriter.SendText("s:" + i.ToString()) {
+						return "sendtext err: " + e
+					}
+				} else {
+					let bin: List[U8] = [b'b', (i & 0xFF) as U8]
+					if let .Err(e) = srvWriter.SendBinary(bin) {
+						return "sendbin err: " + e
+					}
+				}
+				i += 1
+			}
+			"ok"
+		}
+		let rr = reader.Join()
+		let wr = writer.Join()
+		srvWriter.Shutdown()
+		if rr != "ok" { return rr }
+		if wr != "ok" { return wr }
+		if !srvConn.IsClosed() {
+			return "srvConn.IsClosed() must be true after srvWriter.Shutdown()"
+		}
+		"ok"
+	}
+
+	let cliConn = match Connect("ws://127.0.0.1:" + port.ToString() + "/duplex") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e)
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	let cliWriter = match cliConn.SplitPlain() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("client SplitPlain failed: " + e)
+			var cc = cliConn
+			cc.Shutdown()
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	let cliReader = spawn {
+		var r = cliConn
+		var got: I64 = 0
+		for got < count {
+			match r.ReadEvent() {
+				.Ok(.Text(_)) => got += 1
+				.Ok(.Binary(_)) => got += 1
+				.Ok(_) => {}
+				.Err(e) => return "cli read err at " + got.ToString() + ": " + e
+			}
+		}
+		"ok"
+	}
+	let cliSender = spawn {
+		var i: I64 = 0
+		for i < count {
+			if i & 1 == 0 {
+				if let .Err(e) = cliWriter.SendText("c:" + i.ToString()) {
+					return "cli sendtext err: " + e
+				}
+			} else {
+				let bin: List[U8] = [b'c', (i & 0xFF) as U8]
+				if let .Err(e) = cliWriter.SendBinary(bin) {
+					return "cli sendbin err: " + e
+				}
+			}
+			i += 1
+		}
+		"ok"
+	}
+	t.Equal(cliReader.Join(), "ok")
+	t.Equal(cliSender.Join(), "ok")
+	cliWriter.Shutdown()
+	t.Assert(cliConn.IsClosed(), "cliConn.IsClosed() must be true after cliWriter.Shutdown()")
+	t.Equal(srvTask.Join(), "ok")
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestSplitPlainRejectsTls(t: ^testing.Test) {
+	let pair = BuildTestSelfSignedTlsConfig()
+	var srvCfg = pair.0
+	let certPem = pair.1
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		var conn = match AcceptStreamTls(tcp, srvCfg) {
+			.Ok(c) => c
+			.Err(e) => return "tls accept err: " + e
+		}
+		let splitOk = match conn.SplitPlain() {
+			.Err(_) => "rejected"
+			.Ok(_) => "unexpected-ok"
+		}
+		conn.Shutdown()
+		splitOk
+	}
+	var client = match ConnectWithOptions("wss://127.0.0.1:" + port.ToString() + "/tls", ConnectOptions{ serverName: "localhost"; rootCaPem: certPem }) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("wss connect failed: " + e)
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	match client.SplitPlain() {
+		.Err(e) => t.Assert(e.Contains("TLS"), "expected TLS rejection, got: " + e)
+		.Ok(_) => t.Fail("client SplitPlain must reject TLS connections")
+	}
+	t.Equal(serverTask.Join(), "rejected")
+	client.Shutdown()
+	listener.Close()
+}
+
+@Bench
+fun BenchWsMaskInPlace64KB(b: ^testing.Bench) {
+	let buf = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	b.SetBytes(buf.Len())
+	b.Iter(() => {
+		MaskInPlace(buf, 0, buf.Len(), key)
+		b.Keep(buf[0] as I64)
+	})
+}
+
+@Bench
+fun BenchWsDecodeFrameInto64KBMasked(b: ^testing.Bench) {
+	let payload = BenchMakePayload(65536)
+	let key = BenchMakeMaskKey()
+	let wire: List[U8] = List[U8].WithCapacity(65560)
+	_ = EncodeSliceInto(wire, true, .Binary, true, key, payload.AsSlice())
+	let dst: List[U8] = List[U8].WithCapacity(65536)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		dst.Clear()
+		match DecodeFrameInto(dst, wire.AsSlice(), 0, true, 1048576) {
+			.Ok(.Some(pair)) => b.Keep(pair.1)
+			_ => b.Keep(0)
+		}
+	})
+}

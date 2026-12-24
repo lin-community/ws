@@ -26,6 +26,31 @@ pub struct ConnectOptions {
 	pub readTimeoutMs: I64 = 0
 	/// Socket write timeout in milliseconds (`0` leaves the default disabled for plain `ws://`).
 	pub writeTimeoutMs: I64 = 0
+	/// Extra HTTP headers included in the client opening handshake (CRLF/NUL rejected; reserved WS headers ignored).
+	pub headers: Map[String, String] = [:]
+}
+
+fun ContainsCrLfOrNul(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\r' || b == b'\n' || b == 0 as U8 { return true }
+		i += 1
+	}
+	false
+}
+
+fun ValidateExtraHeaders(extraHeaders: Map[String, String]) -> Unit ! String {
+	for k in extraHeaders.Keys() {
+		if ContainsCrLfOrNul(k) {
+			return .Err("ws: header name must not contain CR, LF, or NUL")
+		}
+		let v = extraHeaders.GetOr(k, "")
+		if ContainsCrLfOrNul(v) {
+			return .Err("ws: header value must not contain CR, LF, or NUL")
+		}
+	}
+	.Ok(.())
 }
 
 fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
@@ -82,6 +107,7 @@ fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! St
 @When(BuildTarget.HAS_NET)
 fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeaders: Map[String, String]) -> Conn ! String {
 	let u = try ParseWsUrl(wsUrl)
+	try ValidateExtraHeaders(extraHeaders)
 	let key = try GenerateClientKeySecure()
 	let tcp = try DialWsHost(u, opts.readTimeoutMs)
 	var tcpAlias = tcp
@@ -179,8 +205,7 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 /// Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
 @When(BuildTarget.HAS_NET)
 pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Conn ! String {
-	let empty: Map[String, String] = [:]
-	ConnectWithOptionsAndHeaders(wsUrl, opts, empty)
+	ConnectWithOptionsAndHeaders(wsUrl, opts, opts.headers)
 }
 
 /// Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.

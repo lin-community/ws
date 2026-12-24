@@ -1,6 +1,6 @@
 [package]
 name = "ws"
-version = "0.4.2"
+version = "0.4.3"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin RFC 6455 WebSocket frame codec, handshake verifier, fragmentation assembler, and std.net client/server."

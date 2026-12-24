@@ -22,14 +22,21 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun Assembler.IsFragmented(self) -> Bool` — Returns `true` while a fragmented data message is currently mid-reassembly.
 - `pub fun Assembler.Reset(var self)` — Clears any partial fragmented message state.
 - `pub fun Assembler.Feed(var self, frame: Frame) -> Result[Option[Event],String]` — Feeds a decoded `Frame` into the fragmentation state machine:
-- `pub struct ConnectOptions { pub subprotocol: String pub rootCaPem: String pub serverName: String pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Configuration for `ConnectWithOptions`.
+- `pub struct ConnectOptions { pub subprotocol: String pub rootCaPem: String pub serverName: String pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub headers: Map[String,String] }` — Configuration for `ConnectWithOptions`.
 - `pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Result[Conn,String]` — Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
 - `pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String,String]) -> Result[Conn,String]` — Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
 - `pub fun Connect(wsUrl: String) -> Result[Conn,String]` — Connects to a `ws://host[:port][/path]` or `wss://host[:port][/path]` endpoint and performs the RFC 6455 opening handshake.
 - `pub struct Conn { pub isClient: Bool pub maxFrameBytes: I64 pub recvChunkBytes: I64 /* private fields */ }` — A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
+- `pub struct ConnWriter { /* private fields */ }` — Independent write handle for a Plain TCP `Conn`, returned by `Conn.SplitPlain()`.
+- `pub fun ConnWriter.SendText(self, text: String) -> Result[Unit,String]` — Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
+- `pub fun ConnWriter.SendBinary(self, data: List[U8]) -> Result[Unit,String]` — Sends a `Binary` message (automatically masked when `self.isClient == true`).
+- `pub fun ConnWriter.SendPreEncoded(self, rawFrame: Slice[U8]) -> Result[Unit,String]` — Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
+- `pub fun ConnWriter.Close(self, code: I64, reason: String) -> Result[Unit,String]` — Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then shuts down the socket.
+- `pub fun ConnWriter.Shutdown(self)` — Immediately closes the underlying TCP socket without sending a close frame, unblocking any concurrent reader.
 - `pub fun Conn.Headers(self) -> Map[String,String]` — Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
 - `pub fun Conn.Path(self) -> String` — Returns the HTTP request path negotiated during the opening handshake.
 - `pub fun Conn.IsClosed(self) -> Bool` — Returns `true` if the connection has been closed.
+- `pub fun Conn.SplitPlain(self) -> Result[ConnWriter,String]` — Splits a Plain TCP connection into an independent reader (`Conn`) and writer (`ConnWriter`)
 - `pub fun Conn.SetReadTimeoutMs(var self, ms: I64)` — Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
 - `pub fun Conn.SetWriteTimeoutMs(var self, ms: I64)` — Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
 - `pub fun Conn.WithRecvChunkBytes(self, chunkBytes: I64) -> Conn` — Returns a copy of this connection configured with `chunkBytes` socket receive size.
@@ -66,6 +73,10 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun EncodeFrame(frame: Frame) -> Result[List[U8],String]` — Serializes `frame` into RFC 6455 wire bytes, applying client XOR masking when `frame.masked == true`.
 - `pub fun DecodeFrameAt(buf: List[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[AnonPos(Frame,I64)],String]` — Incrementally parses a single RFC 6455 frame from `buf` starting at `offset`:
 - `pub fun DecodeFrame(buf: List[U8], requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[AnonPos(Frame,I64)],String]` — Incrementally parses a single RFC 6455 frame from `buf`:
+- `pub struct FrameHeader { pub fin: Bool pub opcode: Opcode pub masked: Bool pub maskKey: Array[U8,4] pub payloadOffset: I64 pub payloadLen: I64 pub totalLen: I64 }` — Parsed RFC 6455 wire frame header with absolute payload offset into the input slice.
+- `pub struct FrameMeta { pub fin: Bool pub opcode: Opcode pub masked: Bool pub maskKey: Array[U8,4] pub payloadLen: I64 }` — Metadata returned by `DecodeFrameInto` alongside the next buffer offset.
+- `pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[FrameHeader],String]` — Incrementally parses only the RFC 6455 frame header (and masking key if present) from `buf` starting at `offset`:
+- `pub fun DecodeFrameInto(dst: List[U8], buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> Result[Option[AnonPos(FrameMeta,I64)],String]` — Incrementally parses a single RFC 6455 frame from `buf` starting at `offset` and appends
 - `pub fun Sha1Bytes(data: String) -> List[U8]` — Computes the 20-byte FIPS 180-4 SHA-1 digest of arbitrary-length `data`.
 - `pub fun Sha1Hex(data: String) -> String` — Computes the lowercase hexadecimal SHA-1 digest of `data`.
 - `pub fun ComputeAcceptKey(clientKey: String) -> Result[String,String]` — Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
@@ -80,6 +91,7 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun MaskSliceIntoScalar(dst: List[U8], src: Slice[U8], maskKey: Array[U8,4])` — Scalar reference implementation appending `src` XOR-masked with `maskKey` into `dst`.
 - `pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8,4])` — Appends `src` XOR-masked with `maskKey` into `dst` using `core.simd.{U8x32, U8x16}`
 - `pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8,4])` — Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.
+- `pub fun MaskInPlace(buf: List[U8], start: I64, count: I64, maskKey: Array[U8,4])` — In-place RFC 6455 §5.3 XOR masking on `buf[start..start+count]` using `core.simd.{U8x32, U8x16}`
 - `pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8,4]) -> List[U8]` — Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
 - `pub fun ApplyMask(payload: List[U8], maskKey: Array[U8,4]) -> List[U8]` — Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
 - `pub fun GenerateMaskKeySecure() -> Result[Array[U8,4],String]` [HAS_THREADS] — Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
