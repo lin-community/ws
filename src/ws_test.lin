@@ -3864,8 +3864,12 @@ fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 		var custom = ""
 		for hk, hv in conn.Headers() {
 			let lk = hk.Trim().ToAsciiLower()
-			if lk == "authorization" { auth = hv }
-			if lk == "x-custom-token" { custom = hv }
+			if lk == "authorization" {
+				auth = hv
+			}
+			if lk == "x-custom-token" {
+				custom = hv
+			}
 		}
 		let res = if auth == "Bearer tok123" && custom == "lin-ws" {
 			match conn.SendText("headers-ok") {
