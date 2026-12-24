@@ -66,10 +66,10 @@ fun TestRfc6455AcceptKeyAndClientKeyGeneration(t: ^testing.Test) {
 	t.Equal(k2.Len(), 24)
 	t.NotEqual(k1, k2)
 	if let .Err(e) = ComputeAcceptKey(k1) {
-		t.Fail("generated client key k1 failed validation: " + e)
+		t.Fail("generated client key k1 failed validation: " + e.ToString())
 	}
 	if let .Err(e) = ComputeAcceptKey(k2) {
-		t.Fail("generated client key k2 failed validation: " + e)
+		t.Fail("generated client key k2 failed validation: " + e.ToString())
 	}
 }
 
@@ -79,14 +79,14 @@ fun TestSecureRandomClientKeyAndMaskKeyGeneration(t: ^testing.Test) {
 	let k1 = match GenerateClientKeySecure() {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("GenerateClientKeySecure failed: " + e)
+			t.Fail("GenerateClientKeySecure failed: " + e.ToString())
 			""
 		}
 	}
 	let k2 = match GenerateClientKeySecure() {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("GenerateClientKeySecure failed: " + e)
+			t.Fail("GenerateClientKeySecure failed: " + e.ToString())
 			""
 		}
 	}
@@ -94,17 +94,17 @@ fun TestSecureRandomClientKeyAndMaskKeyGeneration(t: ^testing.Test) {
 	t.Equal(k2.Len(), 24)
 	t.NotEqual(k1, k2)
 	if let .Err(e) = ComputeAcceptKey(k1) {
-		t.Fail("CSPRNG client key k1 failed validation: " + e)
+		t.Fail("CSPRNG client key k1 failed validation: " + e.ToString())
 	}
 	if let .Err(e) = ComputeAcceptKey(k2) {
-		t.Fail("CSPRNG client key k2 failed validation: " + e)
+		t.Fail("CSPRNG client key k2 failed validation: " + e.ToString())
 	}
 
 	// CSPRNG masking key: fixed 4 bytes, not stuck at one value across independent draws
 	let first = match GenerateMaskKeySecure() {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("GenerateMaskKeySecure failed: " + e)
+			t.Fail("GenerateMaskKeySecure failed: " + e.ToString())
 			Array[U8, 4].Zero()
 		}
 	}
@@ -117,7 +117,7 @@ fun TestSecureRandomClientKeyAndMaskKeyGeneration(t: ^testing.Test) {
 					sawDifferent = true
 				}
 			}
-			.Err(e) => t.Fail("GenerateMaskKeySecure failed: " + e)
+			.Err(e) => t.Fail("GenerateMaskKeySecure failed: " + e.ToString())
 		}
 		i += 1
 	}
@@ -198,7 +198,7 @@ fun TestHandshakeRejectionCases(t: ^testing.Test) {
 		body: ""
 	}
 	if let .Err(e) = UpgradeRequest(validReq) {
-		t.Fail("expected valid upgrade to succeed: " + e)
+		t.Fail("expected valid upgrade to succeed: " + e.ToString())
 	}
 
 	// Wrong HTTP method
@@ -454,7 +454,7 @@ fun TestIncrementalPartialBufferAndConcatenatedDecode(t: ^testing.Test) {
 		match DecodeFrame(partial, false, 4096) {
 			.Ok(.None) => {}
 			.Ok(.Some(_)) => t.Fail("prematurely decoded incomplete frame at byte " + i.ToString())
-			.Err(e) => t.Fail("unexpected error on partial prefix: " + e)
+			.Err(e) => t.Fail("unexpected error on partial prefix: " + e.ToString())
 		}
 		i += 1
 	}
@@ -872,7 +872,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 					k += 1
 				}
 			}
-			.Err(e) => t.Fail(e)
+			.Err(e) => t.Fail(e.ToString())
 		}
 		let pf = Frame.Ping(StringToBytes("p" + i.ToString()))
 		match EncodeFrame(pf) {
@@ -883,7 +883,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 					k += 1
 				}
 			}
-			.Err(e) => t.Fail(e)
+			.Err(e) => t.Fail(e.ToString())
 		}
 		i += 1
 	}
@@ -908,7 +908,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 				break
 			}
 			.Err(e) => {
-				t.Fail("DecodeFrameAt failed: " + e)
+				t.Fail("DecodeFrameAt failed: " + e.ToString())
 				break
 			}
 		}
@@ -954,7 +954,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 			t.Equal(pair.0.payload[69999], big[69999])
 		}
 		.Ok(.None) => t.Fail("expected complete large frame")
-		.Err(e) => t.Fail("large frame decode failed: " + e)
+		.Err(e) => t.Fail("large frame decode failed: " + e.ToString())
 	}
 
 	// BuildClosePayload / BuildCloseReplyPayload behavior
@@ -964,7 +964,7 @@ fun TestCursorDecodeStickyLargeFramesAndFrameParts(t: ^testing.Test) {
 			t.Equal(p[0], (1000 >> 8 & 0xFF) as U8)
 			t.Equal(p[1], (1000 & 0xFF) as U8)
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	t.Equal(BuildCloseReplyPayload(CloseCode.NORMAL_CLOSURE).Len(), 2)
 	t.Equal(BuildCloseReplyPayload(CloseCode.NO_STATUS_RCVD).Len(), 0)
@@ -1038,7 +1038,7 @@ fun TestGenerateMaskKeySecureRepeatedDraws(t: ^testing.Test) {
 	let first = match GenerateMaskKeySecure() {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("GenerateMaskKeySecure failed: " + e)
+			t.Fail("GenerateMaskKeySecure failed: " + e.ToString())
 			Array[U8, 4].Zero()
 		}
 	}
@@ -1052,7 +1052,7 @@ fun TestGenerateMaskKeySecureRepeatedDraws(t: ^testing.Test) {
 				}
 			}
 			.Err(e) => {
-				t.Fail("GenerateMaskKeySecure failed on repeated draw: " + e)
+				t.Fail("GenerateMaskKeySecure failed on repeated draw: " + e.ToString())
 				break
 			}
 		}
@@ -1138,7 +1138,7 @@ fun TestPingPongSendFailureShutsDownConnection(t: ^testing.Test) {
 	let pingWire = match EncodeFrame(pingFrame) {
 		.Ok(w) => w
 		.Err(e) => {
-			t.Fail("failed to encode Ping frame: " + e)
+			t.Fail("failed to encode Ping frame: " + e.ToString())
 			return
 		}
 	}
@@ -1308,7 +1308,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 	if let .Err(e) = SendAllString(clientStream, req) {
 		clientStream.Close()
 		listener.Close()
-		t.Fail("failed to send client handshake: " + e)
+		t.Fail("failed to send client handshake: " + e.ToString())
 		return .None
 	}
 	let serverStream = match listener.Accept() {
@@ -1325,7 +1325,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		.Ok(c) => c
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("server AcceptStream failed: " + e)
+			t.Fail("server AcceptStream failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -1334,7 +1334,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		.Err(e) => {
 			serverConn.Shutdown()
 			clientStream.Close()
-			t.Fail("failed to read handshake response: " + e)
+			t.Fail("failed to read handshake response: " + e.ToString())
 			return .None
 		}
 	}
@@ -1343,7 +1343,7 @@ fun NewLoopbackWsPair(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		.Err(e) => {
 			serverConn.Shutdown()
 			clientStream.Close()
-			t.Fail("invalid handshake response: " + e)
+			t.Fail("invalid handshake response: " + e.ToString())
 			let empty: Map[String, String] = [:]
 			empty
 		}
@@ -1379,7 +1379,7 @@ fun TestSendBinaryDoesNotMutateCaller(t: ^testing.Test) {
 
 	match client.SendBinary(payload) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	t.Equal(payload.Len(), snapshot.Len())
 	var i = 0
@@ -1398,7 +1398,7 @@ fun TestSendBinaryDoesNotMutateCaller(t: ^testing.Test) {
 			}
 		}
 		.Ok(_) => t.Fail("expected Binary event")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	client.Shutdown()
 	server.Shutdown()
@@ -1519,19 +1519,19 @@ fun TestReadTimeoutReturnsWithoutClosing(t: ^testing.Test) {
 	let elapsedMs = start.Elapsed().AsMillis()
 	t.Assert(elapsedMs <= 2000, "read timeout returned too slowly: " + elapsedMs.ToString() + "ms")
 	match res {
-		.Err(e) => t.Equal(e, ERR_READ_TIMEOUT)
+		.Err(e) => t.Assert(e.kind == .Timeout && e.message == ERR_READ_TIMEOUT, "expected Timeout error, got: " + e.ToString())
 		.Ok(_) => t.Fail("expected read timeout error")
 	}
 	t.Assert(!client.IsClosed(), "read timeout must not close the connection")
 
 	match server.SendText("after-timeout") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "after-timeout")
 		.Ok(_) => t.Fail("expected Text event after timeout")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	client.Shutdown()
 	server.Shutdown()
@@ -1868,7 +1868,7 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 		let headPair = match ReadHttpHeadAndLeftover(stream, 16384) {
 			.Ok(p) => p
 			.Err(e) => {
-				return "head err: " + e
+				return "head err: " + e.ToString()
 			}
 		}
 		let req = match http.ParseRequest(headPair.0) {
@@ -1880,7 +1880,7 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 		var conn = match AcceptUpgrade(stream, req, headPair.1) {
 			.Ok(c) => c
 			.Err(e) => {
-				return "upgrade err: " + e
+				return "upgrade err: " + e.ToString()
 			}
 		}
 		conn.SetReadTimeoutMs(5000)
@@ -1889,7 +1889,7 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 				match conn.SendText("echo:" + msg) {
 					.Ok(_) => {}
 					.Err(e) => {
-						return "send err: " + e
+						return "send err: " + e.ToString()
 					}
 				}
 				conn.Shutdown()
@@ -1901,14 +1901,14 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 			}
 			.Err(e) => {
 				conn.Shutdown()
-				"read err: " + e
+				"read err: " + e.ToString()
 			}
 		}
 	}
 	var client = match Connect("ws://127.0.0.1:" + port.ToString() + "/test") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("Connect failed: " + e)
+			t.Fail("Connect failed: " + e.ToString())
 			_ = serverTask.Join()
 			listener.Close()
 			return
@@ -1917,12 +1917,12 @@ fun TestAcceptUpgradeWithParsedRequest(t: ^testing.Test) {
 	client.SetReadTimeoutMs(5000)
 	match client.SendText("hello-upgrade") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendText failed: " + e)
+		.Err(e) => t.Fail("SendText failed: " + e.ToString())
 	}
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "echo:hello-upgrade")
 		.Ok(_) => t.Fail("expected Text echo event")
-		.Err(e) => t.Fail("client read failed: " + e)
+		.Err(e) => t.Fail("client read failed: " + e.ToString())
 	}
 	t.Equal(serverTask.Join(), "ok")
 	client.Shutdown()
@@ -1975,13 +1975,13 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 	}
 	match SendAllString(clientStream, reqWire + frameWire) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("client write failed: " + e)
+		.Err(e) => t.Fail("client write failed: " + e.ToString())
 	}
 	let headPair = match ReadHttpHeadAndLeftover(serverStream, 16384) {
 		.Ok(p) => p
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("server head read failed: " + e)
+			t.Fail("server head read failed: " + e.ToString())
 			return
 		}
 	}
@@ -1998,27 +1998,27 @@ fun TestAcceptUpgradeLeftoverBytes(t: ^testing.Test) {
 		.Ok(c) => c
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("AcceptUpgrade failed: " + e)
+			t.Fail("AcceptUpgrade failed: " + e.ToString())
 			return
 		}
 	}
 	match serverConn.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "early")
 		.Ok(_) => t.Fail("expected Text event from leftover frame")
-		.Err(e) => t.Fail("leftover ReadEvent failed: " + e)
+		.Err(e) => t.Fail("leftover ReadEvent failed: " + e.ToString())
 	}
 	let respHead = match ReadHttpHeadAndLeftover(clientStream, 16384) {
 		.Ok(p) => p
 		.Err(e) => {
 			serverConn.Shutdown()
 			clientStream.Close()
-			t.Fail("client response read failed: " + e)
+			t.Fail("client response read failed: " + e.ToString())
 			return
 		}
 	}
 	match ValidateServerHandshake(respHead.0, key) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("invalid handshake response: " + e)
+		.Err(e) => t.Fail("invalid handshake response: " + e.ToString())
 	}
 	serverConn.Shutdown()
 	clientStream.Close()
@@ -2056,13 +2056,13 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 	let badReq = "GET /test HTTP/1.1\r\nHost: 127.0.0.1:" + port.ToString() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n"
 	match SendAllString(clientStream, badReq) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("client write failed: " + e)
+		.Err(e) => t.Fail("client write failed: " + e.ToString())
 	}
 	let headPair = match ReadHttpHeadAndLeftover(serverStream, 16384) {
 		.Ok(p) => p
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("server head read failed: " + e)
+			t.Fail("server head read failed: " + e.ToString())
 			return
 		}
 	}
@@ -2076,13 +2076,13 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 	}
 	match AcceptUpgrade(serverStream, req, headPair.1) {
 		.Ok(_) => t.Fail("AcceptUpgrade must reject Sec-WebSocket-Version: 12")
-		.Err(e) => t.Equal(e, "ws: unsupported Sec-WebSocket-Version (expected 13)")
+		.Err(e) => t.Assert(e.kind == .Protocol && e.message == "ws: unsupported Sec-WebSocket-Version (expected 13)", "expected Protocol error, got: " + e.ToString())
 	}
 	let respHead = match ReadHttpHeadAndLeftover(clientStream, 16384) {
 		.Ok(p) => p
 		.Err(e) => {
 			clientStream.Close()
-			t.Fail("client response read failed: " + e)
+			t.Fail("client response read failed: " + e.ToString())
 			return
 		}
 	}
@@ -2252,7 +2252,7 @@ fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
 			.Some(st) => {
 				match SendAllString(st, wireStr) {
 					.Ok(_) => "ok"
-					.Err(e) => "send err: " + e
+					.Err(e) => "send err: " + e.ToString()
 				}
 			}
 			.None => "send err: missing stream"
@@ -2436,7 +2436,7 @@ fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
 			.Ok(c) => c
 			.Err(e) => {
 				tcp.Close()
-				return "upgrade err: " + e
+				return "upgrade err: " + e.ToString()
 			}
 		}
 		conn.SetReadTimeoutMs(5000)
@@ -2448,11 +2448,11 @@ fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
 				}
 				match conn.SendText("v6:" + msg) {
 					.Ok(_) => "ok"
-					.Err(e) => "send err: " + e
+					.Err(e) => "send err: " + e.ToString()
 				}
 			}
 			.Ok(_) => "unexpected event"
-			.Err(e) => "read err: " + e
+			.Err(e) => "read err: " + e.ToString()
 		}
 		conn.Shutdown()
 		res
@@ -2460,7 +2460,7 @@ fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
 	var client = match Connect("ws://[::1]:" + port.ToString() + "/v6test") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("IPv6 ws Connect failed: " + e)
+			t.Fail("IPv6 ws Connect failed: " + e.ToString())
 			_ = serverTask.Join()
 			listener.Close()
 			return
@@ -2469,12 +2469,12 @@ fun TestLoopbackWsIpv6Localhost(t: ^testing.Test) {
 	client.SetReadTimeoutMs(5000)
 	match client.SendText("ping6") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("SendText failed: " + e)
+		.Err(e) => t.Fail("SendText failed: " + e.ToString())
 	}
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "v6:ping6")
 		.Ok(_) => t.Fail("expected Text event over IPv6 loopback")
-		.Err(e) => t.Fail("IPv6 ReadEvent failed: " + e)
+		.Err(e) => t.Fail("IPv6 ReadEvent failed: " + e.ToString())
 	}
 	t.Equal(serverTask.Join(), "ok")
 	client.Shutdown()
@@ -2611,18 +2611,18 @@ fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
 		}
 		var conn = match AcceptStreamTls(tcp, srvCfg) {
 			.Ok(c) => c
-			.Err(e) => return "tls upgrade err: " + e
+			.Err(e) => return "tls upgrade err: " + e.ToString()
 		}
 		conn.SetReadTimeoutMs(10000)
 		let res = match conn.ReadEvent() {
 			.Ok(.Text(msg)) => {
 				match conn.SendText("wss:" + msg) {
 					.Ok(_) => "ok"
-					.Err(e) => "send err: " + e
+					.Err(e) => "send err: " + e.ToString()
 				}
 			}
 			.Ok(_) => "unexpected event"
-			.Err(e) => "read err: " + e
+			.Err(e) => "read err: " + e.ToString()
 		}
 		conn.Shutdown()
 		res
@@ -2631,7 +2631,7 @@ fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
 	var client = match ConnectWithOptions("wss://127.0.0.1:" + port.ToString() + "/secure", opts) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("wss ConnectWithOptions failed: " + e)
+			t.Fail("wss ConnectWithOptions failed: " + e.ToString())
 			_ = serverTask.Join()
 			listener.Close()
 			return
@@ -2640,12 +2640,12 @@ fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
 	client.SetReadTimeoutMs(10000)
 	match client.SendText("secure") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("wss SendText failed: " + e)
+		.Err(e) => t.Fail("wss SendText failed: " + e.ToString())
 	}
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "wss:secure")
 		.Ok(_) => t.Fail("expected Text event over wss loopback")
-		.Err(e) => t.Fail("wss ReadEvent failed: " + e)
+		.Err(e) => t.Fail("wss ReadEvent failed: " + e.ToString())
 	}
 	t.Assert(!client.IsClosed(), "wss connection should stay open before shutdown")
 	t.Equal(serverTask.Join(), "ok")
@@ -2684,8 +2684,9 @@ fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts
 			t.Fail(label + " must reject but connected")
 		}
 		.Err(e) => {
-			t.Assert(e.Len() > 0, label + " must return a TLS error, got empty message")
-			t.Assert(e.Contains("tls:") || e.Contains("cert") || e.Contains("host") || e.Contains("name") || e.Contains("verify") || e.Contains("SAN") || e.Contains("unknown"), label + " expected certificate/hostname error, got: " + e)
+			t.Assert(e.kind == .Tls, label + " expected WsErrorKind.Tls, got: " + e.ToString())
+			t.Assert(e.message.Len() > 0, label + " must return a TLS error, got empty message")
+			t.Assert(e.message.Contains("tls:") || e.message.Contains("cert") || e.message.Contains("host") || e.message.Contains("name") || e.message.Contains("verify") || e.message.Contains("SAN") || e.message.Contains("unknown"), label + " expected certificate/hostname error, got: " + e.ToString())
 		}
 	}
 	t.Assert(serverTask.Join(), label + " server must observe failed TLS handshake (no plaintext downgrade)")
@@ -2795,20 +2796,20 @@ fun TestDiffEncodeSliceIntoMatchesEncodeFrame(t: ^testing.Test) {
 				let expected = match EncodeFrame(frame) {
 					.Ok(b) => b
 					.Err(e) => {
-						t.Fail("EncodeFrame failed: " + e)
+						t.Fail("EncodeFrame failed: " + e.ToString())
 						return
 					}
 				}
 				let dstSlice: List[U8] = []
 				if let .Err(e) = EncodeSliceInto(dstSlice, true, op, masked, maskKey, payload.AsSlice()) {
-					t.Fail("EncodeSliceInto failed: " + e)
+					t.Fail("EncodeSliceInto failed: " + e.ToString())
 					return
 				}
 				t.Assert(BytesEqualForTest(dstSlice, expected), "EncodeSliceInto mismatch for len=" + n.ToString())
 
 				let dstFrame: List[U8] = []
 				if let .Err(e) = EncodeFrameInto(dstFrame, frame) {
-					t.Fail("EncodeFrameInto failed: " + e)
+					t.Fail("EncodeFrameInto failed: " + e.ToString())
 					return
 				}
 				t.Assert(BytesEqualForTest(dstFrame, expected), "EncodeFrameInto mismatch for len=" + n.ToString())
@@ -2816,7 +2817,7 @@ fun TestDiffEncodeSliceIntoMatchesEncodeFrame(t: ^testing.Test) {
 				if !masked {
 					let dstSrv: List[U8] = []
 					if let .Err(e) = EncodeServerFrameInto(dstSrv, op, payload.AsSlice()) {
-						t.Fail("EncodeServerFrameInto failed: " + e)
+						t.Fail("EncodeServerFrameInto failed: " + e.ToString())
 						return
 					}
 					t.Assert(BytesEqualForTest(dstSrv, expected), "EncodeServerFrameInto mismatch for len=" + n.ToString())
@@ -2882,7 +2883,7 @@ fun ConnectLoopbackWithState(t: ^testing.Test) -> ?struct(Conn, Conn) {
 		.Err(e) => {
 			listener.Close()
 			_ = acceptTask.Join()
-			t.Fail("Connect failed: " + e)
+			t.Fail("Connect failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -2950,7 +2951,7 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 	let emptyBatch: List[List[U8]] = []
 	let validFrame: List[U8] = []
 	if let .Err(e) = EncodeServerFrameInto(validFrame, .Text, "broadcast-ok".Bytes()) {
-		t.Fail("EncodeServerFrameInto failed: " + e)
+		t.Fail("EncodeServerFrameInto failed: " + e.ToString())
 		return
 	}
 	let validBatch: List[List[U8]] = [validFrame]
@@ -2978,13 +2979,13 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 
 	// Server accepts empty fast-returns.
 	if let .Err(e) = server.SendPreEncoded(emptyBytes.AsSlice()) {
-		t.Fail("server empty SendPreEncoded failed: " + e)
+		t.Fail("server empty SendPreEncoded failed: " + e.ToString())
 	}
 	if let .Err(e) = server.SendPreEncodedBytes(emptyBytes) {
-		t.Fail("server empty SendPreEncodedBytes failed: " + e)
+		t.Fail("server empty SendPreEncodedBytes failed: " + e.ToString())
 	}
 	if let .Err(e) = server.SendPreEncodedBatch(emptyBatch.AsSlice()) {
-		t.Fail("server empty SendPreEncodedBatch failed: " + e)
+		t.Fail("server empty SendPreEncodedBatch failed: " + e.ToString())
 	}
 
 	// Server must reject truncated (<2B) and masked frames on all three APIs.
@@ -3014,7 +3015,7 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 
 	// Round-trip valid pre-encoded frames including batch chunking across > 262144 bytes.
 	if let .Err(e) = server.SendPreEncoded(validFrame.AsSlice()) {
-		t.Fail("SendPreEncoded failed: " + e)
+		t.Fail("SendPreEncoded failed: " + e.ToString())
 		return
 	}
 	match client.ReadEvent() {
@@ -3023,7 +3024,7 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 	}
 
 	if let .Err(e) = server.SendPreEncodedBytes(validFrame) {
-		t.Fail("SendPreEncodedBytes failed: " + e)
+		t.Fail("SendPreEncodedBytes failed: " + e.ToString())
 		return
 	}
 	match client.ReadEvent() {
@@ -3035,7 +3036,7 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 	let bigPayload = BenchMakePayload(131072)
 	let bigFrame: List[U8] = []
 	if let .Err(e) = EncodeServerFrameInto(bigFrame, .Binary, bigPayload.AsSlice()) {
-		t.Fail("EncodeServerFrameInto 128KiB failed: " + e)
+		t.Fail("EncodeServerFrameInto 128KiB failed: " + e.ToString())
 		return
 	}
 	let chunkBatch: List[List[U8]] = [bigFrame, emptyBytes, bigFrame, bigFrame]
@@ -3140,7 +3141,7 @@ fun TestMaskPoolRefillErrorNonDeadlockAndWriteBufShrink(t: ^testing.Test) {
 	}
 	t.Assert(!client.IsClosed(), "control frame validation error must keep connection open")
 	if let .Err(e) = client.SendText("after-error-ok") {
-		t.Fail("SendText after invalid control frame failed (possible writeSem leak): " + e)
+		t.Fail("SendText after invalid control frame failed (possible writeSem leak): " + e.ToString())
 	}
 	match server.ReadEvent() {
 		.Ok(.Text(s)) => t.Equal(s, "after-error-ok")
@@ -3161,7 +3162,7 @@ fun TestMaskPoolRefillErrorNonDeadlockAndWriteBufShrink(t: ^testing.Test) {
 		ok
 	}
 	if let .Err(e) = client.SendBinarySlice(huge.AsSlice()) {
-		t.Fail("512 KiB SendBinarySlice failed: " + e)
+		t.Fail("512 KiB SendBinarySlice failed: " + e.ToString())
 	}
 	t.Assert(recvHuge.Join(), "server must receive full 512 KiB binary frame")
 	match client.writeState {
@@ -3171,7 +3172,7 @@ fun TestMaskPoolRefillErrorNonDeadlockAndWriteBufShrink(t: ^testing.Test) {
 		.None => t.Fail("client writeState must be initialized")
 	}
 	if let .Err(e) = client.SendText("small-after-huge") {
-		t.Fail("small send after 512 KiB shrink failed: " + e)
+		t.Fail("small send after 512 KiB shrink failed: " + e.ToString())
 	}
 	match server.ReadEvent() {
 		.Ok(.Text(s)) => t.Equal(s, "small-after-huge")
@@ -3539,7 +3540,7 @@ fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 			var wsConn = match AcceptHijacked(hijacked.0, req, hijacked.1) {
 				.Ok(c) => c
 				.Err(e) => {
-					*result = "accept err: " + e
+					*result = "accept err: " + e.ToString()
 					return
 				}
 			}
@@ -3548,11 +3549,11 @@ fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 				.Ok(.Text(msg)) => {
 					match wsConn.SendText("hijacked:" + msg) {
 						.Ok(_) => "ok"
-						.Err(e) => "send err: " + e
+						.Err(e) => "send err: " + e.ToString()
 					}
 				}
 				.Ok(_) => "unexpected event"
-				.Err(e) => "read err: " + e
+				.Err(e) => "read err: " + e.ToString()
 			}
 			wsConn.Shutdown()
 		})
@@ -3565,7 +3566,7 @@ fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 	var client = match Connect("ws://127.0.0.1:" + port.ToString() + "/hijack") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("client Connect failed: " + e)
+			t.Fail("client Connect failed: " + e.ToString())
 			_ = serverTask.Join()
 			srv.Close()
 			return
@@ -3574,12 +3575,12 @@ fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 	client.SetReadTimeoutMs(10000)
 	match client.SendText("hello") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("client SendText failed: " + e)
+		.Err(e) => t.Fail("client SendText failed: " + e.ToString())
 	}
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "hijacked:hello")
 		.Ok(_) => t.Fail("expected Text event from hijacked ws server")
-		.Err(e) => t.Fail("client ReadEvent failed: " + e)
+		.Err(e) => t.Fail("client ReadEvent failed: " + e.ToString())
 	}
 	t.Equal(serverTask.Join(), "ok")
 	client.Shutdown()
@@ -3682,7 +3683,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 	match EncodeSliceInto(wire, true, .Text, true, key, p1.AsSlice()) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("encode p1 failed: " + e)
+			t.Fail("encode p1 failed: " + e.ToString())
 			return
 		}
 	}
@@ -3690,7 +3691,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 	match EncodeSliceInto(wire, true, .Binary, true, key, p2.AsSlice()) {
 		.Ok(_) => {}
 		.Err(e) => {
-			t.Fail("encode p2 failed: " + e)
+			t.Fail("encode p2 failed: " + e.ToString())
 			return
 		}
 	}
@@ -3706,7 +3707,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 				return
 			}
 			.Err(e) => {
-				t.Fail("unexpected error for partial frame cut=" + cut.ToString() + ": " + e)
+				t.Fail("unexpected error for partial frame cut=" + cut.ToString() + ": " + e.ToString())
 				return
 			}
 		}
@@ -3723,7 +3724,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 			t.Equal(hdr.totalLen, 11)
 		}
 		.Ok(.None) => t.Fail("expected FrameHeader once header+maskKey are present")
-		.Err(e) => t.Fail("unexpected DecodeFrameHeader err: " + e)
+		.Err(e) => t.Fail("unexpected DecodeFrameHeader err: " + e.ToString())
 	}
 
 	// Decode both sticky frames sequentially reusing dst.
@@ -3740,7 +3741,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 			return
 		}
 		.Err(e) => {
-			t.Fail("decode first sticky frame err: " + e)
+			t.Fail("decode first sticky frame err: " + e.ToString())
 			return
 		}
 	}
@@ -3753,7 +3754,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 			t.Equal(pair.1, wire.Len())
 		}
 		.Ok(.None) => t.Fail("expected second sticky frame")
-		.Err(e) => t.Fail("decode second sticky frame err: " + e)
+		.Err(e) => t.Fail("decode second sticky frame err: " + e.ToString())
 	}
 
 	// Exceeding maxPayloadBytes returns .Err and leaves dst untouched.
@@ -3810,7 +3811,7 @@ fun TestDecodeFrameHeaderAndIntoAdversarial(t: ^testing.Test) {
 fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 	let badVal: Map[String, String] = ["X-Test": "ok\r\nInjected: 1"]
 	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badVal }) {
-		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected CRLF error, got: " + e)
+		.Err(e) => t.Assert(e.message.Contains("CR, LF, or NUL"), "expected CRLF error, got: " + e.ToString())
 		.Ok(c) => {
 			var cc = c
 			cc.Shutdown()
@@ -3819,7 +3820,7 @@ fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 	}
 	let badName: Map[String, String] = ["X-Bad\nName": "v"]
 	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badName }) {
-		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected CRLF header name error, got: " + e)
+		.Err(e) => t.Assert(e.message.Contains("CR, LF, or NUL"), "expected CRLF header name error, got: " + e.ToString())
 		.Ok(c) => {
 			var cc = c
 			cc.Shutdown()
@@ -3828,7 +3829,7 @@ fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 	}
 	let badNul: Map[String, String] = ["X-Nul": "a\0b"]
 	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badNul }) {
-		.Err(e) => t.Assert(e.Contains("CR, LF, or NUL"), "expected NUL header value error, got: " + e)
+		.Err(e) => t.Assert(e.message.Contains("CR, LF, or NUL"), "expected NUL header value error, got: " + e.ToString())
 		.Ok(c) => {
 			var cc = c
 			cc.Shutdown()
@@ -3858,7 +3859,7 @@ fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 		}
 		var conn = match AcceptStreamTls(tcp, srvCfg) {
 			.Ok(c) => c
-			.Err(e) => return "tls accept err: " + e
+			.Err(e) => return "tls accept err: " + e.ToString()
 		}
 		var auth = ""
 		var custom = ""
@@ -3874,7 +3875,7 @@ fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 		let res = if auth == "Bearer tok123" && custom == "lin-ws" {
 			match conn.SendText("headers-ok") {
 				.Ok(_) => "ok"
-				.Err(e) => "send err: " + e
+				.Err(e) => "send err: " + e.ToString()
 			}
 		} else {
 			"missing headers auth=" + auth + " custom=" + custom
@@ -3893,7 +3894,7 @@ fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 	var client = match ConnectWithOptions("wss://127.0.0.1:" + port.ToString() + "/hdr", opts) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("wss ConnectWithOptions with headers failed: " + e)
+			t.Fail("wss ConnectWithOptions with headers failed: " + e.ToString())
 			_ = serverTask.Join()
 			listener.Close()
 			return
@@ -3902,7 +3903,7 @@ fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 	match client.ReadEvent() {
 		.Ok(.Text(msg)) => t.Equal(msg, "headers-ok")
 		.Ok(_) => t.Fail("expected headers-ok text event")
-		.Err(e) => t.Fail("client ReadEvent failed: " + e + " server=" + serverTask.Join())
+		.Err(e) => t.Fail("client ReadEvent failed: " + e.ToString() + " server=" + serverTask.Join())
 	}
 	client.Shutdown()
 	listener.Close()
@@ -3927,11 +3928,11 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 		}
 		let srvConn = match AcceptStream(tcp) {
 			.Ok(c) => c
-			.Err(e) => return "upgrade err: " + e
+			.Err(e) => return "upgrade err: " + e.ToString()
 		}
 		let srvWriter = match srvConn.SplitPlain() {
 			.Ok(w) => w
-			.Err(e) => return "split err: " + e
+			.Err(e) => return "split err: " + e.ToString()
 		}
 		let reader = spawn {
 			var r = srvConn
@@ -3941,7 +3942,7 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 					.Ok(.Text(_)) => got += 1
 					.Ok(.Binary(_)) => got += 1
 					.Ok(_) => {}
-					.Err(e) => return "srv read err at " + got.ToString() + ": " + e
+					.Err(e) => return "srv read err at " + got.ToString() + ": " + e.ToString()
 				}
 			}
 			"ok"
@@ -3952,19 +3953,19 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 				if i % 3 == 0 {
 					let frame: List[U8] = []
 					if let .Err(e) = EncodeServerFrameInto(frame, .Text, ("s:" + i.ToString()).Bytes()) {
-						return "encode err: " + e
+						return "encode err: " + e.ToString()
 					}
 					if let .Err(e) = srvWriter.SendPreEncoded(frame.AsSlice()) {
-						return "preencoded err: " + e
+						return "preencoded err: " + e.ToString()
 					}
 				} else if i % 3 == 1 {
 					if let .Err(e) = srvWriter.SendText("s:" + i.ToString()) {
-						return "sendtext err: " + e
+						return "sendtext err: " + e.ToString()
 					}
 				} else {
 					let bin: List[U8] = [b'b', (i & 0xFF) as U8]
 					if let .Err(e) = srvWriter.SendBinary(bin) {
-						return "sendbin err: " + e
+						return "sendbin err: " + e.ToString()
 					}
 				}
 				i += 1
@@ -3985,7 +3986,7 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 	let cliConn = match Connect("ws://127.0.0.1:" + port.ToString() + "/duplex") {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("connect failed: " + e)
+			t.Fail("connect failed: " + e.ToString())
 			_ = srvTask.Join()
 			listener.Close()
 			return
@@ -3994,7 +3995,7 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 	let cliWriter = match cliConn.SplitPlain() {
 		.Ok(w) => w
 		.Err(e) => {
-			t.Fail("client SplitPlain failed: " + e)
+			t.Fail("client SplitPlain failed: " + e.ToString())
 			var cc = cliConn
 			cc.Shutdown()
 			_ = srvTask.Join()
@@ -4010,7 +4011,7 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 				.Ok(.Text(_)) => got += 1
 				.Ok(.Binary(_)) => got += 1
 				.Ok(_) => {}
-				.Err(e) => return "cli read err at " + got.ToString() + ": " + e
+				.Err(e) => return "cli read err at " + got.ToString() + ": " + e.ToString()
 			}
 		}
 		"ok"
@@ -4020,12 +4021,12 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 		for i < count {
 			if i & 1 == 0 {
 				if let .Err(e) = cliWriter.SendText("c:" + i.ToString()) {
-					return "cli sendtext err: " + e
+					return "cli sendtext err: " + e.ToString()
 				}
 			} else {
 				let bin: List[U8] = [b'c', (i & 0xFF) as U8]
 				if let .Err(e) = cliWriter.SendBinary(bin) {
-					return "cli sendbin err: " + e
+					return "cli sendbin err: " + e.ToString()
 				}
 			}
 			i += 1
@@ -4061,7 +4062,7 @@ fun TestSplitPlainRejectsTls(t: ^testing.Test) {
 		}
 		var conn = match AcceptStreamTls(tcp, srvCfg) {
 			.Ok(c) => c
-			.Err(e) => return "tls accept err: " + e
+			.Err(e) => return "tls accept err: " + e.ToString()
 		}
 		let splitOk = match conn.SplitPlain() {
 			.Err(_) => "rejected"
@@ -4073,19 +4074,76 @@ fun TestSplitPlainRejectsTls(t: ^testing.Test) {
 	var client = match ConnectWithOptions("wss://127.0.0.1:" + port.ToString() + "/tls", ConnectOptions{ serverName: "localhost"; rootCaPem: certPem }) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("wss connect failed: " + e)
+			t.Fail("wss connect failed: " + e.ToString())
 			_ = serverTask.Join()
 			listener.Close()
 			return
 		}
 	}
 	match client.SplitPlain() {
-		.Err(e) => t.Assert(e.Contains("TLS"), "expected TLS rejection, got: " + e)
+		.Err(e) => {
+			t.Assert(e.kind == .InvalidInput, "expected InvalidInput kind, got: " + e.ToString())
+			t.Assert(e.message.Contains("TLS"), "expected TLS rejection, got: " + e.ToString())
+		}
 		.Ok(_) => t.Fail("client SplitPlain must reject TLS connections")
 	}
 	t.Equal(serverTask.Join(), "rejected")
 	client.Shutdown()
 	listener.Close()
+}
+
+@Test
+fun TestWsStructuredErrors(t: ^testing.Test) {
+	t.Equal(WsErrorKind.InvalidInput.ToString(), "invalid_input")
+	t.Equal(WsErrorKind.Protocol.ToString(), "protocol")
+	t.Equal(WsErrorKind.LimitExceeded.ToString(), "limit_exceeded")
+	t.Equal(WsErrorKind.Timeout.ToString(), "timeout")
+	t.Equal(WsErrorKind.Closed.ToString(), "closed")
+	t.Equal(WsErrorKind.Tls.ToString(), "tls")
+	t.Equal(WsErrorKind.Io.ToString(), "io")
+
+	let a = WsError.New(.Protocol, "bad frame")
+	let b = WsError.New(.Protocol, "bad frame")
+	let c = WsError.New(.Timeout, "bad frame")
+	t.Assert(a == b, "identical WsError values must compare equal")
+	t.Assert(a != c, "different WsError kinds must not compare equal")
+	t.Equal(a.ToString(), "protocol: bad frame")
+
+	match ParseWsUrl("http://example.com/ws") {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad scheme, got: " + e.ToString())
+		.Ok(_) => t.Fail("ParseWsUrl should reject http:// scheme")
+	}
+	match ComputeAcceptKey("short") {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for bad key, got: " + e.ToString())
+		.Ok(_) => t.Fail("ComputeAcceptKey should reject short key")
+	}
+	let badFrame: List[U8] = [0xC1u8, 0x00u8]
+	match DecodeFrameHeader(badFrame.AsSlice(), 0, false, 1024) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol for RSV bits, got: " + e.ToString())
+		.Ok(_) => t.Fail("DecodeFrameHeader should reject RSV1 bit")
+	}
+	let tooBigFrame: List[U8] = [0x82u8, 0x10u8]
+	match DecodeFrameHeader(tooBigFrame.AsSlice(), 0, false, 4) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded, got: " + e.ToString())
+		.Ok(_) => t.Fail("DecodeFrameHeader should reject oversized frame")
+	}
+	match BuildClosePayload(1000, "x".Repeat(124)) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded for close payload, got: " + e.ToString())
+		.Ok(_) => t.Fail("BuildClosePayload should reject >125 byte payload")
+	}
+	match BuildClosePayload(1005, "") {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for reserved close code, got: " + e.ToString())
+		.Ok(_) => t.Fail("BuildClosePayload should reject 1005")
+	}
+	let badHeaders: Map[String, String] = ["X-Test": "ok\r\nInjected: 1"]
+	match ConnectWithHeaders("ws://127.0.0.1:9/ws", "", badHeaders) {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF header, got: " + e.ToString())
+		.Ok(_) => t.Fail("ConnectWithHeaders should reject CRLF header")
+	}
+	match ValidateServerHandshake("HTTP/1.1 200 OK\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==") {
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol for non-101 status, got: " + e.ToString())
+		.Ok(_) => t.Fail("ValidateServerHandshake should reject 200 OK")
+	}
 }
 
 @Bench

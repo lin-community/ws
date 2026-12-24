@@ -6,6 +6,7 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 
 - **Zero dependencies, Pure Lin**: Requires **Lin `>=0.21.0`** with zero external packages (`[pure]`). TLS 1.3 `wss://` delegates directly to `std.tls`, certificate/PEM parsing delegates to `std.crypto`, and SHA-1 (`Sha1Bytes`, `Sha1Hex`) + `Sec-WebSocket-Accept` (`ComputeAcceptKey`) are implemented in pure Lin.
 - **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`, `AcceptHijacked`, `AcceptHijackedWithProtocol`, `AcceptStreamTls`).
+- **Structured Error Handling (`WsError` / `WsErrorKind`)**: All fallible public APIs return typed `! WsError` with `kind: WsErrorKind` (`.InvalidInput`, `.Protocol`, `.LimitExceeded`, `.Timeout`, `.Closed`, `.Tls`, `.Io`) and `message: String`, implementing `Eq` and `ToString` (breaking change from `0.4.x` `! String`).
 - **SIMD-Accelerated Mask XOR**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `core.simd.{U8x32, U8x16}` gated by `core.cpu.Has(...)` (AVX2 on x86_64, ASIMD/NEON on ARM64, SSE4.2 on x86_64) with a safe scalar fallback (`MaskSliceIntoScalar`). Only `src/mask.lin` uses a narrow, bounds-checked `fixed` + `unsafe` block exclusively for `U8x32`/`U8x16.{Load, Store}` (zero FFI, zero `unsafe` public API).
 - **Streaming Wire Frame Codec**: `EncodeFrame`, zero-alloc `DecodeFrameHeader` / `DecodeFrameInto`, and backward-compatible `DecodeFrame` / `DecodeFrameAt` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
 - **Fragmentation State Machine (`Assembler`)**: Reassembles multi-frame `Text` and `Binary` messages across `Continuation` frames while allowing interleaved `Ping` / `Pong` / `Close` control frames per RFC 6455 §5.4 and validating RFC 3629 UTF-8 across fragment boundaries.
@@ -19,14 +20,14 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.4.3"
+"lin-community/ws" = "0.5.0"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.4.3` has **0 dependencies** and requires **Lin `>=0.21.0`**.
+`ws@0.5.0` has **0 dependencies** and requires **Lin `>=0.21.0`**.
 
 ## Usage
 
@@ -93,7 +94,7 @@ fun HandleWs(req: http.Request, rw: ^http.ResponseWriter) {
 ```lin
 import ws
 
-fun RunClient() -> Unit ! String {
+fun RunClient() -> Unit ! ws.WsError {
 	var conn = try ws.Connect("ws://127.0.0.1:9001/chat")
 	defer { conn.Shutdown() }
 
@@ -113,7 +114,7 @@ import std.net
 import std.tls
 import ws
 
-fun ConnectTrusted(pem: String) -> Unit ! String {
+fun ConnectTrusted(pem: String) -> Unit ! ws.WsError {
 	let opts = ws.ConnectOptions{
 		serverName: "localhost"
 		rootCaPem: pem
@@ -126,7 +127,7 @@ fun ConnectTrusted(pem: String) -> Unit ! String {
 	_ = try conn.ReadEvent()
 }
 
-fun AcceptTls(tcp: net.TcpStream, serverCfg: tls.TlsServerConfig) -> Unit ! String {
+fun AcceptTls(tcp: net.TcpStream, serverCfg: tls.TlsServerConfig) -> Unit ! ws.WsError {
 	var conn = try ws.AcceptStreamTls(tcp, serverCfg)
 	defer { conn.Shutdown() }
 	_ = try conn.ReadEvent()

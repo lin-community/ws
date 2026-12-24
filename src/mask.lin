@@ -205,13 +205,13 @@ pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
 /// Draws 4 fresh bytes directly from `std.rand.RandomBytes` for each key.
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
 @When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
-pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
+pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 	let raw = match rand.RandomBytes(4) {
 		.Ok(v) => v
-		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+		.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 	}
 	if raw.Len() < 4 {
-		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+		return .Err(WsError.New(.Io, "ws: CSPRNG returned insufficient bytes for WebSocket masking key"))
 	}
 	var key = Array[U8, 4].Zero()
 	key[0] = raw[0]
@@ -223,13 +223,13 @@ pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
 
 /// Single-threaded variant of `GenerateMaskKeySecure`: draws 4 bytes directly from the OS CSPRNG.
 @When(!BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
-pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! String {
+pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 	let raw = match rand.RandomBytes(4) {
 		.Ok(v) => v
-		.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+		.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 	}
 	if raw.Len() < 4 {
-		return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+		return .Err(WsError.New(.Io, "ws: CSPRNG returned insufficient bytes for WebSocket masking key"))
 	}
 	var key = Array[U8, 4].Zero()
 	key[0] = raw[0]

@@ -69,8 +69,10 @@ def Conn {
 		}
 	}
 
-	fun SendSliceInternal(var self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! String {
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+	fun SendSliceInternal(var self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! WsError {
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		LockWrite(self.writeSem)
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
@@ -109,7 +111,7 @@ def Conn {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
@@ -192,20 +194,22 @@ def Conn {
 	/// Splits a Plain TCP connection into an independent reader (`Conn`) and writer (`ConnWriter`)
 	/// safe for concurrent blocking read + write coroutines (`0` `--race` data races).
 	/// Returns `.Err` for `Transport.Tls` (TLS `Read`/`Write` both mutate `TlsStream` state).
-	pub fun SplitPlain(self) -> ConnWriter ! String {
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+	pub fun SplitPlain(self) -> ConnWriter ! WsError {
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		let st = match self.writeState {
 			.Some(s) => s
-			.None => return .Err("ws: connection lacks shared state for SplitPlain")
+			.None => return .Err(WsError.New(.InvalidInput, "ws: connection lacks shared state for SplitPlain"))
 		}
 		let tcp = match self.transport {
 			.Some(.Plain(s)) => s
-			.Some(.Tls(_)) => return .Err("ws: SplitPlain is not supported for TLS connections")
-			.Some(.Hijacked(_)) => return .Err("ws: SplitPlain is not supported for hijacked HTTP connections")
+			.Some(.Tls(_)) => return .Err(WsError.New(.InvalidInput, "ws: SplitPlain is not supported for TLS connections"))
+			.Some(.Hijacked(_)) => return .Err(WsError.New(.InvalidInput, "ws: SplitPlain is not supported for hijacked HTTP connections"))
 			.None => {
 				match self.stream {
 					.Some(s) => s
-					.None => return .Err("ws: connection has no underlying TCP stream")
+					.None => return .Err(WsError.New(.InvalidInput, "ws: connection has no underlying TCP stream"))
 				}
 			}
 		}
@@ -291,17 +295,19 @@ def Conn {
 	///
 	/// Any transport write failure marks the connection closed (via `Shutdown`) so subsequent
 	/// operations fail fast on a broken connection. Frame validation errors do not close it.
-	pub fun SendFrame(var self, frame: Frame) -> Unit ! String {
+	pub fun SendFrame(var self, frame: Frame) -> Unit ! WsError {
 		self.SendSliceInternal(frame.fin, frame.opcode, frame.masked, frame.maskKey, false, frame.payload.AsSlice())
 	}
 
 	/// Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
 	/// Plain TCP is zero-copy; prefer `SendPreEncodedBytes` when broadcasting owned `List[U8]` over `wss://`.
-	pub fun SendPreEncoded(var self, rawFrame: Slice[U8]) -> Unit ! String {
+	pub fun SendPreEncoded(var self, rawFrame: Slice[U8]) -> Unit ! WsError {
 		if self.isClient {
-			return .Err("ws: SendPreEncoded is only valid on server connections")
+			return .Err(WsError.New(.InvalidInput, "ws: SendPreEncoded is only valid on server connections"))
 		}
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		if rawFrame.Len() == 0 { return .Ok(.()) }
 		try ValidateRawServerFrame(rawFrame)
 		LockWrite(self.writeSem)
@@ -311,17 +317,19 @@ def Conn {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
 
 	/// Zero-copy on both `ws://` and `wss://` (`Transport.WriteBytes`) for owned pre-encoded server frames.
-	pub fun SendPreEncodedBytes(var self, rawFrame: List[U8]) -> Unit ! String {
+	pub fun SendPreEncodedBytes(var self, rawFrame: List[U8]) -> Unit ! WsError {
 		if self.isClient {
-			return .Err("ws: SendPreEncoded is only valid on server connections")
+			return .Err(WsError.New(.InvalidInput, "ws: SendPreEncoded is only valid on server connections"))
 		}
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		if rawFrame.Len() == 0 { return .Ok(.()) }
 		try ValidateRawServerFrame(rawFrame.AsSlice())
 		LockWrite(self.writeSem)
@@ -331,17 +339,19 @@ def Conn {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
 
 	/// Coalesces multiple pre-encoded unmasked frames into `writeBuf` and sends them in a single `WriteBytes` call.
-	pub fun SendPreEncodedBatch(var self, frames: Slice[List[U8]]) -> Unit ! String {
+	pub fun SendPreEncodedBatch(var self, frames: Slice[List[U8]]) -> Unit ! WsError {
 		if self.isClient {
-			return .Err("ws: SendPreEncoded is only valid on server connections")
+			return .Err(WsError.New(.InvalidInput, "ws: SendPreEncoded is only valid on server connections"))
 		}
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		let count = frames.Len()
 		if count == 0 { return .Ok(.()) }
 		var fi: I64 = 0
@@ -363,12 +373,12 @@ def Conn {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
 
-	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! String {
+	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! WsError {
 		match self.writeState {
 			.Some(st) => {
 				if st.closed.Load() || st.closeSent.Swap(true) { return .Ok(.()) }
@@ -382,35 +392,35 @@ def Conn {
 	}
 
 	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
-	pub fun SendText(var self, text: String) -> Unit ! String {
+	pub fun SendText(var self, text: String) -> Unit ! WsError {
 		if !text.IsValidUtf8() {
-			return .Err("ws: SendText payload must be valid UTF-8")
+			return .Err(WsError.New(.InvalidInput, "ws: SendText payload must be valid UTF-8"))
 		}
 		self.SendSliceInternal(true, .Text, self.isClient, Array[U8, 4].Zero(), true, text.Bytes())
 	}
 
 	/// Sends a `Binary` message from a `Slice[U8]` without copying the caller payload (automatically masked when `self.isClient == true`).
-	pub fun SendBinarySlice(var self, payload: Slice[U8]) -> Unit ! String {
+	pub fun SendBinarySlice(var self, payload: Slice[U8]) -> Unit ! WsError {
 		self.SendSliceInternal(true, .Binary, self.isClient, Array[U8, 4].Zero(), true, payload)
 	}
 
 	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
-	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! String {
+	pub fun SendBinary(var self, payload: List[U8]) -> Unit ! WsError {
 		self.SendBinarySlice(payload.AsSlice())
 	}
 
 	/// Sends a `Ping` control frame (`<= 125` bytes).
-	pub fun SendPing(var self, payload: List[U8]) -> Unit ! String {
+	pub fun SendPing(var self, payload: List[U8]) -> Unit ! WsError {
 		self.SendSliceInternal(true, .Ping, self.isClient, Array[U8, 4].Zero(), true, payload.AsSlice())
 	}
 
 	/// Sends a `Pong` control frame (`<= 125` bytes).
-	pub fun SendPong(var self, payload: List[U8]) -> Unit ! String {
+	pub fun SendPong(var self, payload: List[U8]) -> Unit ! WsError {
 		self.SendSliceInternal(true, .Pong, self.isClient, Array[U8, 4].Zero(), true, payload.AsSlice())
 	}
 
 	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
-	pub fun Close(var self, code: I64, reason: String) -> Unit ! String {
+	pub fun Close(var self, code: I64, reason: String) -> Unit ! WsError {
 		let unmaskedClose = try Frame.Close(code, reason)
 		let res = self.SendCloseOnce(unmaskedClose.payload)
 		self.Shutdown()
@@ -451,11 +461,11 @@ def Conn {
 		}
 	}
 
-	fun FailProtocol(var self, err: String) {
+	fun FailProtocol(var self, err: WsError) {
 		if !self.IsClosed() && !self.IsCloseSent() {
-			let code = if err.Contains("UTF-8") {
+			let code = if err.message.Contains("UTF-8") {
 				CloseCode.INVALID_PAYLOAD
-			} else if err.Contains("max") {
+			} else if err.kind == .LimitExceeded {
 				CloseCode.MESSAGE_TOO_BIG
 			} else {
 				CloseCode.PROTOCOL_ERROR
@@ -470,8 +480,10 @@ def Conn {
 	/// - Automatically replies with a matching `Pong` frame whenever a `Ping` frame arrives.
 	/// - Automatically echoes a `Close` response frame and closes the underlying stream on peer `Close`.
 
-	pub fun ReadEvent(var self) -> Event ! String {
-		if self.IsClosed() { return .Err("ws: connection is closed") }
+	pub fun ReadEvent(var self) -> Event ! WsError {
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		for {
 			let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
 				.Ok(v) => v
@@ -524,18 +536,18 @@ def Conn {
 					let n = match self.ReadTransport(self.readBuf, chunkSize) {
 						.Ok(c) => c
 						.Err(e) => {
-							if e.kind == .TimedOut { return .Err(ERR_READ_TIMEOUT) }
+							if e.kind == .TimedOut { return .Err(WsError.New(.Timeout, ERR_READ_TIMEOUT)) }
 							self.Shutdown()
-							return .Err(e.ToString())
+							return .Err(WsError.New(.Io, e.ToString()))
 						}
 					}
 					if n == 0 {
 						self.Shutdown()
-						return .Err("ws: unexpected EOF on WebSocket stream")
+						return .Err(WsError.New(.Closed, "ws: unexpected EOF on WebSocket stream"))
 					}
 				}
 			}
 		}
-		.Err("ws: connection closed")
+		.Err(WsError.New(.Closed, "ws: connection closed"))
 	}
 }

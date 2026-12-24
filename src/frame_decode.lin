@@ -25,9 +25,11 @@ pub struct FrameMeta {
 /// - Returns `.Ok(.Some(header))` with `payloadOffset` pointing at the first payload byte inside `buf`
 ///   and `totalLen` equal to the full wire frame length (`headerLen + maskLen + payloadLen`).
 /// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation.
-pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?FrameHeader ! String {
+pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?FrameHeader ! WsError {
 	let bufLen = buf.Len()
-	if offset < 0 || offset > bufLen { return .Err("ws: invalid decode offset") }
+	if offset < 0 || offset > bufLen {
+		return .Err(WsError.New(.InvalidInput, "ws: invalid decode offset"))
+	}
 	let avail = bufLen - offset
 	if avail < 2 { return .Ok(.None) }
 
@@ -36,29 +38,29 @@ pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxP
 	let fin = b0 & 0x80 != 0
 	let rsv = b0 & 0x70
 	if rsv != 0 {
-		return .Err("ws: non-zero RSV1/RSV2/RSV3 bits without negotiated extension")
+		return .Err(WsError.New(.Protocol, "ws: non-zero RSV1/RSV2/RSV3 bits without negotiated extension"))
 	}
 
 	let opcode = match Opcode.FromByte((b0 & 0x0F) as U8) {
 		.Some(op) => op
-		.None => return .Err("ws: unknown or reserved opcode")
+		.None => return .Err(WsError.New(.Protocol, "ws: unknown or reserved opcode"))
 	}
 
 	let masked = b1 & 0x80 != 0
 	if requireMasked && !masked {
-		return .Err("ws: unmasked client frame rejected (RFC 6455 §5.1)")
+		return .Err(WsError.New(.Protocol, "ws: unmasked client frame rejected (RFC 6455 §5.1)"))
 	}
 	if !requireMasked && masked {
-		return .Err("ws: masked server frame rejected (RFC 6455 §5.1)")
+		return .Err(WsError.New(.Protocol, "ws: masked server frame rejected (RFC 6455 §5.1)"))
 	}
 
 	let len7 = b1 & 0x7F
 	if opcode.IsControl() {
 		if !fin {
-			return .Err("ws: fragmented control frame rejected (RFC 6455 §5.5)")
+			return .Err(WsError.New(.Protocol, "ws: fragmented control frame rejected (RFC 6455 §5.5)"))
 		}
 		if len7 > 125 {
-			return .Err("ws: control frame payload exceeds 125 bytes (RFC 6455 §5.5)")
+			return .Err(WsError.New(.LimitExceeded, "ws: control frame payload exceeds 125 bytes (RFC 6455 §5.5)"))
 		}
 	}
 
@@ -68,13 +70,13 @@ pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxP
 		if avail < 4 { return .Ok(.None) }
 		payloadLen = buf[offset + 2] as I64 << 8 | buf[offset + 3] as I64
 		if payloadLen < 126 {
-			return .Err("ws: non-minimal 16-bit payload length encoding")
+			return .Err(WsError.New(.Protocol, "ws: non-minimal 16-bit payload length encoding"))
 		}
 		headerLen = 4
 	} else if len7 == 127 {
 		if avail < 10 { return .Ok(.None) }
 		if buf[offset + 2] & 0x80 as U8 != 0 as U8 {
-			return .Err("ws: 64-bit payload length MSB must be 0")
+			return .Err(WsError.New(.Protocol, "ws: 64-bit payload length MSB must be 0"))
 		}
 		var len64: U64 = 0 as U64
 		var k = 0
@@ -84,18 +86,18 @@ pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxP
 		}
 		payloadLen = len64 as I64
 		if payloadLen <= 65535 {
-			return .Err("ws: non-minimal 64-bit payload length encoding")
+			return .Err(WsError.New(.Protocol, "ws: non-minimal 64-bit payload length encoding"))
 		}
 		headerLen = 10
 	}
 
 	if maxPayloadBytes >= 0 && payloadLen > maxPayloadBytes {
-		return .Err("ws: frame payload exceeds maxPayloadBytes limit")
+		return .Err(WsError.New(.LimitExceeded, "ws: frame payload exceeds maxPayloadBytes limit"))
 	}
 
 	let maskLen = if masked { 4 } else { 0 }
 	if payloadLen > 9223372036854775000 - headerLen - maskLen {
-		return .Err("ws: frame length overflow")
+		return .Err(WsError.New(.LimitExceeded, "ws: frame length overflow"))
 	}
 	if avail < headerLen + maskLen { return .Ok(.None) }
 
@@ -119,10 +121,12 @@ pub fun DecodeFrameHeader(buf: Slice[U8], offset: I64, requireMasked: Bool, maxP
 	}))
 }
 
-fun ValidateClosePayloadRaw(raw: Slice[U8], masked: Bool, maskKey: Array[U8, 4]) -> Unit ! String {
+fun ValidateClosePayloadRaw(raw: Slice[U8], masked: Bool, maskKey: Array[U8, 4]) -> Unit ! WsError {
 	let n = raw.Len()
 	if n == 0 { return .Ok(.()) }
-	if n == 1 { return .Err("ws: close frame payload cannot be 1 byte") }
+	if n == 1 {
+		return .Err(WsError.New(.Protocol, "ws: close frame payload cannot be 1 byte"))
+	}
 	var scratch = Array[U8, 125].Zero()
 	var i: I64 = 0
 	for i < n {
@@ -137,7 +141,7 @@ fun ValidateClosePayloadRaw(raw: Slice[U8], masked: Bool, maskKey: Array[U8, 4])
 /// - Returns `.Ok(.None)` when `buf[offset..]` contains an incomplete frame prefix (leaving `dst` untouched).
 /// - Returns `.Ok(.Some(.(meta, nextOffset)))` when a full valid frame is decoded.
 /// - Returns `.Err(...)` immediately on any RFC 6455 protocol violation (leaving `dst` untouched).
-pub fun DecodeFrameInto(dst: List[U8], buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(FrameMeta, I64) ! String {
+pub fun DecodeFrameInto(dst: List[U8], buf: Slice[U8], offset: I64, requireMasked: Bool, maxPayloadBytes: I64) -> ?struct(FrameMeta, I64) ! WsError {
 	let hdr = match try DecodeFrameHeader(buf, offset, requireMasked, maxPayloadBytes) {
 		.Some(h) => h
 		.None => return .Ok(.None)

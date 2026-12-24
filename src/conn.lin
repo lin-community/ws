@@ -41,14 +41,14 @@ fun MaybeShrinkWriteBuf(st: ^ConnWriteState) {
 }
 
 @When(BuildTarget.HAS_NET)
-fun NextMaskKeyFromState(st: ^ConnWriteState) -> Array[U8, 4] ! String {
+fun NextMaskKeyFromState(st: ^ConnWriteState) -> Array[U8, 4] ! WsError {
 	if st.maskPoolPos + 4 > st.maskPool.Len() {
 		let fresh = match rand.RandomBytes(CONN_MASK_POOL_BYTES) {
 			.Ok(v) => v
-			.Err(e) => return .Err("ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString())
+			.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 		}
 		if fresh.Len() < 4 {
-			return .Err("ws: CSPRNG returned insufficient bytes for WebSocket masking key")
+			return .Err(WsError.New(.Io, "ws: CSPRNG returned insufficient bytes for WebSocket masking key"))
 		}
 		st.maskPool = fresh
 		st.maskPoolPos = 0
@@ -64,7 +64,7 @@ fun NextMaskKeyFromState(st: ^ConnWriteState) -> Array[U8, 4] ! String {
 }
 
 @When(BuildTarget.HAS_NET)
-fun NextMaskKeyLocked(state: ?^ConnWriteState) -> Array[U8, 4] ! String {
+fun NextMaskKeyLocked(state: ?^ConnWriteState) -> Array[U8, 4] ! WsError {
 	match state {
 		.Some(st) => NextMaskKeyFromState(st)
 		.None => GenerateMaskKeySecure()
@@ -72,12 +72,12 @@ fun NextMaskKeyLocked(state: ?^ConnWriteState) -> Array[U8, 4] ! String {
 }
 
 @When(BuildTarget.HAS_NET)
-fun ValidateRawServerFrame(rawFrame: Slice[U8]) -> Unit ! String {
+fun ValidateRawServerFrame(rawFrame: Slice[U8]) -> Unit ! WsError {
 	if rawFrame.Len() < 2 {
-		return .Err("ws: pre-encoded frame is truncated (must be at least 2 bytes)")
+		return .Err(WsError.New(.Protocol, "ws: pre-encoded frame is truncated (must be at least 2 bytes)"))
 	}
 	if rawFrame[1] & 0x80 as U8 != 0 as U8 {
-		return .Err("ws: pre-encoded server frame must not be masked")
+		return .Err(WsError.New(.Protocol, "ws: pre-encoded server frame must not be masked"))
 	}
 	.Ok(.())
 }
@@ -165,8 +165,10 @@ def ConnWriter {
 		t.WriteAll(data)
 	}
 
-	fun SendSlicePlain(self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! String {
-		if self.writeState.closed.Load() { return .Err("ws: connection is closed") }
+	fun SendSlicePlain(self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! WsError {
+		if self.writeState.closed.Load() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		LockWrite(self.writeSem)
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
@@ -192,30 +194,32 @@ def ConnWriter {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
 
 	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
-	pub fun SendText(self, text: String) -> Unit ! String {
+	pub fun SendText(self, text: String) -> Unit ! WsError {
 		if !text.IsValidUtf8() {
-			return .Err("ws: SendText payload must be valid UTF-8")
+			return .Err(WsError.New(.InvalidInput, "ws: SendText payload must be valid UTF-8"))
 		}
 		self.SendSlicePlain(true, .Text, self.isClient, Array[U8, 4].Zero(), true, text.Bytes())
 	}
 
 	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
-	pub fun SendBinary(self, data: List[U8]) -> Unit ! String {
+	pub fun SendBinary(self, data: List[U8]) -> Unit ! WsError {
 		self.SendSlicePlain(true, .Binary, self.isClient, Array[U8, 4].Zero(), true, data.AsSlice())
 	}
 
 	/// Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
-	pub fun SendPreEncoded(self, rawFrame: Slice[U8]) -> Unit ! String {
+	pub fun SendPreEncoded(self, rawFrame: Slice[U8]) -> Unit ! WsError {
 		if self.isClient {
-			return .Err("ws: SendPreEncoded is only valid on server connections")
+			return .Err(WsError.New(.InvalidInput, "ws: SendPreEncoded is only valid on server connections"))
 		}
-		if self.writeState.closed.Load() { return .Err("ws: connection is closed") }
+		if self.writeState.closed.Load() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		if rawFrame.Len() == 0 { return .Ok(.()) }
 		try ValidateRawServerFrame(rawFrame)
 		LockWrite(self.writeSem)
@@ -225,15 +229,15 @@ def ConnWriter {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
 				self.Shutdown()
-				.Err(e.ToString())
+				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
 	}
 
 	/// Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then shuts down the socket.
-	pub fun Close(self, code: I64, reason: String) -> Unit ! String {
+	pub fun Close(self, code: I64, reason: String) -> Unit ! WsError {
 		let unmaskedClose = try Frame.Close(code, reason)
-		var res: Unit ! String = .Ok(.())
+		var res: Unit ! WsError = .Ok(.())
 		if !self.writeState.closed.Load() && !self.writeState.closeSent.Swap(true) {
 			res = self.SendSlicePlain(true, .Close, self.isClient, Array[U8, 4].Zero(), true, unmaskedClose.payload.AsSlice())
 		}

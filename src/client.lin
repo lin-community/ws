@@ -40,25 +40,27 @@ fun ContainsCrLfOrNul(s: String) -> Bool {
 	false
 }
 
-fun ValidateExtraHeaders(extraHeaders: Map[String, String]) -> Unit ! String {
+fun ValidateExtraHeaders(extraHeaders: Map[String, String]) -> Unit ! WsError {
 	for k in extraHeaders.Keys() {
 		if ContainsCrLfOrNul(k) {
-			return .Err("ws: header name must not contain CR, LF, or NUL")
+			return .Err(WsError.New(.InvalidInput, "ws: header name must not contain CR, LF, or NUL"))
 		}
 		let v = extraHeaders.GetOr(k, "")
 		if ContainsCrLfOrNul(v) {
-			return .Err("ws: header value must not contain CR, LF, or NUL")
+			return .Err(WsError.New(.InvalidInput, "ws: header value must not contain CR, LF, or NUL"))
 		}
 	}
 	.Ok(.())
 }
 
-fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
+fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! WsError {
 	let addrs = match net.Resolve(u.host) {
 		.Ok(a) => a
-		.Err(e) => return .Err(e.ToString())
+		.Err(e) => return .Err(WsError.New(.Io, e.ToString()))
 	}
-	if addrs.Len() == 0 { return .Err("ws: failed to resolve host: " + u.host) }
+	if addrs.Len() == 0 {
+		return .Err(WsError.New(.Io, "ws: failed to resolve host: " + u.host))
+	}
 	let connectTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 10000 }
 	let connectOpts = net.ConnectOptions{
 		timeout: time.Duration.FromMillis(connectTimeoutMs)
@@ -66,34 +68,36 @@ fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! String {
 		keepAlive: false
 	}
 	var lastErr = ""
+	var lastKind = WsErrorKind.Io
 	for ip in addrs {
 		let addr = net.SocketAddr.New(ip, u.port as U16)
 		match net.TcpStream.ConnectWith(addr, connectOpts) {
 			.Ok(s) => return .Ok(s)
 			.Err(e) => {
+				lastKind = if e.kind == .TimedOut { .Timeout } else { .Io }
 				lastErr = e.ToString()
 			}
 		}
 	}
-	.Err("ws: connect failed for " + u.host + ":" + u.port.ToString() + ": " + lastErr)
+	.Err(WsError.New(lastKind, "ws: connect failed for " + u.host + ":" + u.port.ToString() + ": " + lastErr))
 }
 
-fun ParseRootCaPem(pem: String) -> List[crypto.X509Cert] ! String {
+fun ParseRootCaPem(pem: String) -> List[crypto.X509Cert] ! WsError {
 	let ders = crypto.PemDecodeAll(pem.Bytes(), "CERTIFICATE")
 	if ders.Len() == 0 {
-		return .Err("tls: no CERTIFICATE block found in rootCaPem")
+		return .Err(WsError.New(.Tls, "tls: no CERTIFICATE block found in rootCaPem"))
 	}
 	let roots: List[crypto.X509Cert] = []
 	for der in ders {
 		match crypto.X509Cert.ParseDer(der.AsSlice()) {
 			.Ok(cert) => roots.Push(cert)
-			.Err(e) => return .Err("tls: invalid root CA certificate in rootCaPem: " + e.message)
+			.Err(e) => return .Err(WsError.New(.Tls, "tls: invalid root CA certificate in rootCaPem: " + e.message))
 		}
 	}
 	.Ok(roots)
 }
 
-fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! String {
+fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! WsError {
 	let verifyName = if opts.serverName != "" { opts.serverName } else { host }
 	let roots: List[crypto.X509Cert] = if opts.rootCaPem != "" { try ParseRootCaPem(opts.rootCaPem) } else { [] }
 	.Ok(tls.TlsConfig{
@@ -105,7 +109,7 @@ fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! St
 }
 
 @When(BuildTarget.HAS_NET)
-fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeaders: Map[String, String]) -> Conn ! String {
+fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeaders: Map[String, String]) -> Conn ! WsError {
 	let u = try ParseWsUrl(wsUrl)
 	try ValidateExtraHeaders(extraHeaders)
 	let key = try GenerateClientKeySecure()
@@ -145,8 +149,8 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 			.Err(e) => {
 				tcpAlias.Close()
 				let msg = e.ToString()
-				if msg.StartsWith("tls:") { return .Err(msg) }
-				return .Err("tls: " + msg)
+				if msg.StartsWith("tls:") { return .Err(WsError.New(.Tls, msg)) }
+				return .Err(WsError.New(.Tls, "tls: " + msg))
 			}
 		}
 		tlsStream.SetReadTimeout(time.Duration.FromMillis(effReadMs))
@@ -156,7 +160,7 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 		Transport.Plain(tcp)
 	} else {
 		tcpAlias.Close()
-		return .Err("ws: unsupported URL scheme: " + u.scheme)
+		return .Err(WsError.New(.InvalidInput, "ws: unsupported URL scheme: " + u.scheme))
 	}
 
 	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, opts.subprotocol, extraHeaders)
@@ -165,7 +169,7 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 		.Err(e) => {
 			transport.Close()
 			tcpAlias.Close()
-			return .Err(e.ToString())
+			return .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 		}
 	}
 	let headPair = match ReadHttpHeadAndLeftoverTransport(var transport, 16384) {
@@ -204,20 +208,20 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 
 /// Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
 @When(BuildTarget.HAS_NET)
-pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Conn ! String {
+pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Conn ! WsError {
 	ConnectWithOptionsAndHeaders(wsUrl, opts, opts.headers)
 }
 
 /// Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
 @When(BuildTarget.HAS_NET)
-pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String, String]) -> Conn ! String {
+pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String, String]) -> Conn ! WsError {
 	let opts = ConnectOptions{ subprotocol: subprotocol }
 	ConnectWithOptionsAndHeaders(wsUrl, opts, extraHeaders)
 }
 
 /// Connects to a `ws://host[:port][/path]` or `wss://host[:port][/path]` endpoint and performs the RFC 6455 opening handshake.
 @When(BuildTarget.HAS_NET)
-pub fun Connect(wsUrl: String) -> Conn ! String {
+pub fun Connect(wsUrl: String) -> Conn ! WsError {
 	let empty: Map[String, String] = [:]
 	ConnectWithHeaders(wsUrl, "", empty)
 }

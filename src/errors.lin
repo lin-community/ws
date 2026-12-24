@@ -1,0 +1,90 @@
+//! Structured error types for RFC 6455 WebSocket operations.
+
+/// Error category returned by fallible `ws` APIs.
+pub enum WsErrorKind {
+	InvalidInput
+	Protocol
+	LimitExceeded
+	Timeout
+	Closed
+	Tls
+	Io
+}
+
+def WsErrorKind: Eq {
+	/// Returns `true` when both error kinds are identical.
+	pub fun Eq(self, other: WsErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+}
+
+def WsErrorKind: ToString {
+	/// Returns a stable snake_case label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.Protocol => "protocol"
+			.LimitExceeded => "limit_exceeded"
+			.Timeout => "timeout"
+			.Closed => "closed"
+			.Tls => "tls"
+			.Io => "io"
+		}
+	}
+}
+
+/// Structured error returned by all fallible functions in `ws`.
+pub struct WsError {
+	pub kind: WsErrorKind
+	pub message: String
+}
+
+def WsError {
+	/// Creates a new `WsError` with an explicit `kind` and human-readable `message`.
+	pub fun New(kind: WsErrorKind, message: String) -> WsError {
+		WsError{ kind: kind; message: message }
+	}
+}
+
+def WsError: Eq {
+	/// Returns `true` when both error kind and message are identical.
+	pub fun Eq(self, other: WsError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+}
+
+def WsError: ToString {
+	/// Formats this error as `kind: message`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

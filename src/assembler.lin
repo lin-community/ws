@@ -59,11 +59,13 @@ def Assembler {
 	/// - Initial/continuation fragments return `.Ok(.None)` until the final `fin == true` frame completes the message.
 	/// - Completed `Text` messages and `Close` reasons are strictly validated as RFC 3629 UTF-8.
 
-	pub fun Feed(var self, frame: Frame) -> ?Event ! String {
+	pub fun Feed(var self, frame: Frame) -> ?Event ! WsError {
 		if frame.opcode.IsControl() {
-			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if !frame.fin {
+				return .Err(WsError.New(.Protocol, "ws: control frame cannot be fragmented"))
+			}
 			if frame.payload.Len() > 125 {
-				return .Err("ws: control frame payload exceeds 125 bytes")
+				return .Err(WsError.New(.LimitExceeded, "ws: control frame payload exceeds 125 bytes"))
 			}
 			match frame.opcode {
 				.Ping => return .Ok(.Some(Event.Ping(CloneBytes(frame.payload))))
@@ -77,21 +79,21 @@ def Assembler {
 					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
 					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
 				}
-				_ => return .Err("ws: unexpected control opcode")
+				_ => return .Err(WsError.New(.Protocol, "ws: unexpected control opcode"))
 			}
 		}
 
 		if frame.opcode.IsData() {
 			if self.inProgress {
-				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+				return .Err(WsError.New(.Protocol, "ws: unexpected new data frame while fragmented message is incomplete"))
 			}
 			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
-				return .Err("ws: message payload exceeds maxMessageBytes limit")
+				return .Err(WsError.New(.LimitExceeded, "ws: message payload exceeds maxMessageBytes limit"))
 			}
 			if frame.fin {
 				if frame.opcode == .Text {
 					if !IsValidUtf8(frame.payload) {
-						return .Err("ws: invalid UTF-8 in Text message")
+						return .Err(WsError.New(.Protocol, "ws: invalid UTF-8 in Text message"))
 					}
 					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
 				}
@@ -105,11 +107,11 @@ def Assembler {
 
 		// Opcode.Continuation
 		if !self.inProgress {
-			return .Err("ws: unexpected Continuation frame without active fragmented message")
+			return .Err(WsError.New(.Protocol, "ws: unexpected Continuation frame without active fragmented message"))
 		}
 		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
 			self.Reset()
-			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}
 		AppendBytes(self.buffer, frame.payload)
 		if !frame.fin { return .Ok(.None) }
@@ -119,18 +121,20 @@ def Assembler {
 		self.Reset()
 		if op == .Text {
 			if !IsValidUtf8(completed) {
-				return .Err("ws: invalid UTF-8 in reassembled Text message")
+				return .Err(WsError.New(.Protocol, "ws: invalid UTF-8 in reassembled Text message"))
 			}
 			return .Ok(.Some(Event.Text(BytesToString(completed))))
 		}
 		.Ok(.Some(Event.Binary(completed)))
 	}
 
-	fun FeedOwned(var self, frame: Frame) -> ?Event ! String {
+	fun FeedOwned(var self, frame: Frame) -> ?Event ! WsError {
 		if frame.opcode.IsControl() {
-			if !frame.fin { return .Err("ws: control frame cannot be fragmented") }
+			if !frame.fin {
+				return .Err(WsError.New(.Protocol, "ws: control frame cannot be fragmented"))
+			}
 			if frame.payload.Len() > 125 {
-				return .Err("ws: control frame payload exceeds 125 bytes")
+				return .Err(WsError.New(.LimitExceeded, "ws: control frame payload exceeds 125 bytes"))
 			}
 			match frame.opcode {
 				.Ping => return .Ok(.Some(Event.Ping(frame.payload)))
@@ -144,21 +148,21 @@ def Assembler {
 					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
 					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
 				}
-				_ => return .Err("ws: unexpected control opcode")
+				_ => return .Err(WsError.New(.Protocol, "ws: unexpected control opcode"))
 			}
 		}
 
 		if frame.opcode.IsData() {
 			if self.inProgress {
-				return .Err("ws: unexpected new data frame while fragmented message is incomplete")
+				return .Err(WsError.New(.Protocol, "ws: unexpected new data frame while fragmented message is incomplete"))
 			}
 			if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes {
-				return .Err("ws: message payload exceeds maxMessageBytes limit")
+				return .Err(WsError.New(.LimitExceeded, "ws: message payload exceeds maxMessageBytes limit"))
 			}
 			if frame.fin {
 				if frame.opcode == .Text {
 					if !IsValidUtf8(frame.payload) {
-						return .Err("ws: invalid UTF-8 in Text message")
+						return .Err(WsError.New(.Protocol, "ws: invalid UTF-8 in Text message"))
 					}
 					return .Ok(.Some(Event.Text(BytesToString(frame.payload))))
 				}
@@ -172,11 +176,11 @@ def Assembler {
 
 		// Opcode.Continuation
 		if !self.inProgress {
-			return .Err("ws: unexpected Continuation frame without active fragmented message")
+			return .Err(WsError.New(.Protocol, "ws: unexpected Continuation frame without active fragmented message"))
 		}
 		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
 			self.Reset()
-			return .Err("ws: reassembled fragmented message exceeds maxMessageBytes limit")
+			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}
 		AppendBytes(self.buffer, frame.payload)
 		if !frame.fin { return .Ok(.None) }
@@ -188,7 +192,7 @@ def Assembler {
 		self.Reset()
 		if op == .Text {
 			if !IsValidUtf8(completed) {
-				return .Err("ws: invalid UTF-8 in reassembled Text message")
+				return .Err(WsError.New(.Protocol, "ws: invalid UTF-8 in reassembled Text message"))
 			}
 			return .Ok(.Some(Event.Text(BytesToString(completed))))
 		}

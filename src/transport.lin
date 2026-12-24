@@ -208,23 +208,23 @@ def Transport {
 
 /// Sends all bytes of a `String` over a plain `TcpStream` using `io.WriteAll`.
 @When(BuildTarget.HAS_NET)
-fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! String {
+fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! WsError {
 	if data.Len() == 0 { return .Ok(.()) }
 	var tcp = stream
 	match io.WriteAll[net.TcpStream](var tcp, data.Bytes()) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 	}
 }
 
 /// Sends all bytes of a `List[U8]` over a plain `TcpStream` using zero-copy `io.WriteAll`.
 @When(BuildTarget.HAS_NET)
-fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! String {
+fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! WsError {
 	if data.Len() == 0 { return .Ok(.()) }
 	var tcp = stream
 	match io.WriteAll[net.TcpStream](var tcp, data.AsSlice()) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 	}
 }
 
@@ -243,21 +243,21 @@ fun FindCrlfCrlfAt(buf: List[U8], fromPos: I64) -> I64 {
 
 /// Reads the HTTP handshake head over any `Transport`, returning `(head, leftover)` bytes.
 @When(BuildTarget.HAS_NET)
-fun ReadHttpHeadAndLeftoverTransport(var t: Transport, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+fun ReadHttpHeadAndLeftoverTransport(var t: Transport, maxHeaderBytes: I64) -> struct(String, List[U8]) ! WsError {
 	let buf: List[U8] = []
 	var scanPos: I64 = 0
 	for buf.Len() <= maxHeaderBytes {
 		let n = match t.ReadInto(buf, HANDSHAKE_CHUNK_BYTES) {
 			.Ok(c) => c
-			.Err(e) => return .Err(e.ToString())
+			.Err(e) => return .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 		}
 		if n == 0 {
-			return .Err("ws: connection closed before HTTP handshake completed")
+			return .Err(WsError.New(.Closed, "ws: connection closed before HTTP handshake completed"))
 		}
 		let sep = FindCrlfCrlfAt(buf, scanPos)
 		if sep >= 0 {
 			if sep + 4 > maxHeaderBytes {
-				return .Err("ws: HTTP handshake headers exceed size limit")
+				return .Err(WsError.New(.LimitExceeded, "ws: HTTP handshake headers exceed size limit"))
 			}
 			let headBlock = BytesToStringRange(buf, 0, sep + 4)
 			let tail = SliceBytes(buf, sep + 4, buf.Len())
@@ -265,12 +265,12 @@ fun ReadHttpHeadAndLeftoverTransport(var t: Transport, maxHeaderBytes: I64) -> s
 		}
 		scanPos = if buf.Len() > 3 { buf.Len() - 3 } else { 0 }
 	}
-	.Err("ws: HTTP handshake headers exceed size limit")
+	.Err(WsError.New(.LimitExceeded, "ws: HTTP handshake headers exceed size limit"))
 }
 
 /// Reads the HTTP handshake head from a plain `TcpStream`, returning `(head, leftover)` bytes.
 @When(BuildTarget.HAS_NET)
-fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! String {
+fun ReadHttpHeadAndLeftover(stream: net.TcpStream, maxHeaderBytes: I64) -> struct(String, List[U8]) ! WsError {
 	var t = Transport.Plain(stream)
 	ReadHttpHeadAndLeftoverTransport(var t, maxHeaderBytes)
 }
