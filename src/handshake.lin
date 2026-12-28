@@ -170,7 +170,7 @@ pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
 @When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
 pub fun GenerateClientKeySecure() -> String ! WsError {
-	let raw = match rand.RandomBytes(16) {
+	let raw = match rand.Bytes(16) {
 		.Ok(v) => v
 		.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for Sec-WebSocket-Key: " + e.ToString()))
 	}
@@ -254,7 +254,7 @@ pub fun BuildClientHandshakeWithEarlyData(
 	subprotocol: String,
 	extraHeaders: Map[String, String],
 	earlyDataHeader: String,
-	earlyData: Slice[U8]
+	earlyData: Slice[U8],
 ) -> String {
 	let cleanHost = StripCrLf(host.Trim())
 	let rawPath = StripCrLf(path.Trim())
@@ -313,7 +313,7 @@ pub fun BuildClientHandshakeWithEarlyData(
 		sb.Append(edEncoded)
 		sb.Append("\r\n")
 	}
-	var keys = extraHeaders.Keys()
+	let keys = extraHeaders.Keys()
 	keys.Sort()
 	var i = 0
 	for i < keys.Len() {
@@ -340,7 +340,7 @@ pub fun BuildClientHandshake(
 	path: String,
 	key: String,
 	subprotocol: String,
-	extraHeaders: Map[String, String]
+	extraHeaders: Map[String, String],
 ) -> String {
 	let emptyEd: List[U8] = []
 	BuildClientHandshakeWithEarlyData(host, path, key, subprotocol, extraHeaders, "", emptyEd.AsSlice())
@@ -481,7 +481,7 @@ pub fun ExtractEarlyData(req: http.Request, headerName: String, subprotocol: Str
 pub fun UpgradeRequestWithHeaders(
 	req: http.Request,
 	subprotocol: String,
-	extraHeaders: Map[String, String]
+	extraHeaders: Map[String, String],
 ) -> String ! WsError {
 	try ValidateExtraHeaders(extraHeaders)
 	if req.method != "GET" {
@@ -515,7 +515,7 @@ pub fun UpgradeRequestWithHeaders(
 		sb.Append(cleanProto)
 		sb.Append("\r\n")
 	}
-	var keys = extraHeaders.Keys()
+	let keys = extraHeaders.Keys()
 	keys.Sort()
 	var i = 0
 	for i < keys.Len() {

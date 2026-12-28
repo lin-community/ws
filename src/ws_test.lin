@@ -20,17 +20,17 @@ fun TestSha1FipsVectors(t: ^testing.Test) {
 	// 56 bytes: FIPS 180-4 official 448-bit 2-block vector
 	t.Equal(
 		Sha1Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-		"84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+		"84983e441c3bd26ebaae4aa1f95129e5e54670f1",
 	)
 	// 64 bytes: exact block-size boundary (requires 2 SHA-1 blocks)
 	t.Equal(
 		Sha1Hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-		"ce4303f6b22257d9c9cf314ef1dee4707c6e1c13"
+		"ce4303f6b22257d9c9cf314ef1dee4707c6e1c13",
 	)
 	// 112 bytes: FIPS 180-4 official 896-bit multi-block vector
 	t.Equal(
 		Sha1Hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
-		"a49b2446a02c645bf419f995b67091253a04a259"
+		"a49b2446a02c645bf419f995b67091253a04a259",
 	)
 }
 
@@ -312,7 +312,7 @@ fun TestRfc6455Section57MaskedHelloVector(t: ^testing.Test) {
 
 	let expected: List[U8] = [
 		0x81 as U8, 0x85 as U8, 0x37 as U8, 0xFA as U8, 0x21 as U8, 0x3D as U8, 0x7F as U8,
-		0x9F as U8, 0x4D as U8, 0x51 as U8, 0x58 as U8
+		0x9F as U8, 0x4D as U8, 0x51 as U8, 0x58 as U8,
 	]
 	t.Equal(encoded.Len(), expected.Len())
 	var i = 0
@@ -583,21 +583,21 @@ fun TestDecodeFrameProtocolViolations(t: ^testing.Test) {
 	}
 	let nonMin64: List[U8] = [
 		0x82 as U8, 127 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0xFF as U8,
-		0xFF as U8
+		0xFF as U8,
 	]
 	if let .Ok(_) = DecodeFrame(nonMin64, false, 1048576) {
 		t.Fail("expected non-minimal 64-bit length error")
 	}
 	let msb64: List[U8] = [
 		0x82 as U8, 127 as U8, 0x80 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 0 as U8,
-		0 as U8
+		0 as U8,
 	]
 	if let .Ok(_) = DecodeFrame(msb64, false, 1048576) {
 		t.Fail("expected 64-bit MSB=1 error")
 	}
 	let overLimit64: List[U8] = [
 		0x82 as U8, 127 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, 0x01 as U8, 0 as U8, 0 as U8,
-		0 as U8
+		0 as U8,
 	]
 	if let .Ok(_) = DecodeFrame(overLimit64, false, 65536) {
 		t.Fail("expected maxPayloadBytes limit rejection on oversized 64-bit header")
@@ -677,7 +677,7 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 	let goodCodes: List[I64] = [
 		CloseCode.NORMAL_CLOSURE, CloseCode.PROTOCOL_ERROR, CloseCode.UNSUPPORTED_DATA,
 		CloseCode.INVALID_PAYLOAD, CloseCode.POLICY_VIOLATION, CloseCode.MESSAGE_TOO_BIG,
-		CloseCode.INTERNAL_ERROR, 3000, 4999
+		CloseCode.INTERNAL_ERROR, 3000, 4999,
 	]
 	var gi = 0
 	for gi < goodCodes.Len() {
@@ -688,7 +688,7 @@ fun TestCloseFramesAndWireCodeValidation(t: ^testing.Test) {
 
 	// Invalid UTF-8 in Close reason MUST be rejected
 	let badUtf8Close: List[U8] = [
-		0x88 as U8, 0x04 as U8, 0x03 as U8, 0xE8 as U8, 0xFF as U8, 0xFE as U8
+		0x88 as U8, 0x04 as U8, 0x03 as U8, 0xE8 as U8, 0xFF as U8, 0xFE as U8,
 	]
 	if let .Ok(_) = DecodeFrame(badUtf8Close, false, 1024) {
 		t.Fail("expected invalid UTF-8 in Close reason to be rejected")
@@ -1015,12 +1015,12 @@ fun BenchWsEncodeFrame64KBMasked(b: ^testing.Bench) {
 	key[3] = 17 as U8
 	let frame = Frame.NewMasked(true, .Binary, key, payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1042,12 +1042,12 @@ fun BenchWsDecodeFrame64KBMasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, true, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Test
@@ -1263,7 +1263,7 @@ fun TestEncodeFrameWireMatchesEncodeFrame(t: ^testing.Test) {
 		closeEmpty,
 		Frame.NewMasked(true, .Close, key, closeEmpty.payload),
 		close125,
-		Frame.NewMasked(true, .Close, key, close125.payload)
+		Frame.NewMasked(true, .Close, key, close125.payload),
 	]
 	var cci = 0
 	for cci < closeCases.Len() {
@@ -1456,7 +1456,7 @@ fun TestReadEventFragmentedBinaryOwned(t: ^testing.Test) {
 		Frame.NewMasked(false, .Binary, key, part1a),
 		Frame.NewMasked(true, .Continuation, key, part1b),
 		Frame.NewMasked(false, .Binary, key, part2a),
-		Frame.NewMasked(true, .Continuation, key, part2b)
+		Frame.NewMasked(true, .Continuation, key, part2b),
 	]
 	let wire: List[U8] = []
 	var fi = 0
@@ -1562,7 +1562,7 @@ fun TestReadTimeoutReturnsWithoutClosing(t: ^testing.Test) {
 	match res {
 		.Err(e) => t.Assert(
 			e.kind == .Timeout && e.message == ERR_READ_TIMEOUT,
-			"expected Timeout error, got: " + e.ToString()
+			"expected Timeout error, got: " + e.ToString(),
 		)
 		.Ok(_) => t.Fail("expected read timeout error")
 	}
@@ -1705,12 +1705,12 @@ fun BenchWsEncodeFrame64BMasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(64)
 	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1718,12 +1718,12 @@ fun BenchWsEncodeFrame64BUnmasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(64)
 	let frame = Frame.New(true, .Binary, payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1731,12 +1731,12 @@ fun BenchWsEncodeFrame256BMasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(256)
 	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1744,12 +1744,12 @@ fun BenchWsEncodeFrame256BUnmasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(256)
 	let frame = Frame.New(true, .Binary, payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1757,12 +1757,12 @@ fun BenchWsEncodeFrame1KBMasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(1024)
 	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1770,12 +1770,12 @@ fun BenchWsEncodeFrame1KBUnmasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(1024)
 	let frame = Frame.New(true, .Binary, payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrame(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1787,12 +1787,12 @@ fun BenchWsDecodeFrame64BMasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, true, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1804,12 +1804,12 @@ fun BenchWsDecodeFrame64BUnmasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, false, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1821,12 +1821,12 @@ fun BenchWsDecodeFrame256BMasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, true, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1838,12 +1838,12 @@ fun BenchWsDecodeFrame256BUnmasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, false, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1855,12 +1855,12 @@ fun BenchWsDecodeFrame1KBMasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, true, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1872,12 +1872,12 @@ fun BenchWsDecodeFrame1KBUnmasked(b: ^testing.Bench) {
 		.Err(_) => List[U8].New()
 	}
 	b.SetBytes(wire.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeFrame(wire, false, 131072) {
 			.Ok(.Some(pair)) => b.Keep(pair.0.payload.Len())
 			_ => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1885,12 +1885,12 @@ fun BenchWsEncodeFrameWire1KBMasked(b: ^testing.Bench) {
 	let payload = BenchMakePayload(1024)
 	let frame = Frame.NewMasked(true, .Binary, BenchMakeMaskKey(), payload)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodeFrameWire(frame) {
 			.Ok(w) => b.Keep(w.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -2125,7 +2125,7 @@ fun TestAcceptUpgradeRejectsBadVersion(t: ^testing.Test) {
 		.Ok(_) => t.Fail("AcceptUpgrade must reject Sec-WebSocket-Version: 12")
 		.Err(e) => t.Assert(
 			e.kind == .Protocol && e.message == "ws: unsupported Sec-WebSocket-Version (expected 13)",
-			"expected Protocol error, got: " + e.ToString()
+			"expected Protocol error, got: " + e.ToString(),
 		)
 	}
 	let respHead = match ReadHttpHeadAndLeftover(clientStream, 16384) {
@@ -2174,7 +2174,7 @@ fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
 		}
 		let frames: List[Frame] = [
 			Frame.New(true, .Binary, payload),
-			Frame.NewMasked(true, .Binary, key, payload)
+			Frame.NewMasked(true, .Binary, key, payload),
 		]
 		var fi = 0
 		for fi < frames.Len() {
@@ -2195,7 +2195,7 @@ fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
 			}
 			t.Assert(
 				BytesEqualForTest(encoded, StringToBytes(wire)),
-				"EncodeFrameWire must match EncodeFrame for large payloads"
+				"EncodeFrameWire must match EncodeFrame for large payloads",
 			)
 			let lenBytes = if n < 126 {
 				0
@@ -2235,7 +2235,7 @@ fun TestLargeFrameEncodeDecodeAndMaskBatching(t: ^testing.Test) {
 			t.Assert(maskOk, "MaskSlice must apply exact 32-bit rolling XOR over large payloads")
 			t.Assert(
 				BytesEqualForTest(ApplyMask(masked, key), payload),
-				"ApplyMask must be symmetric over large payloads"
+				"ApplyMask must be symmetric over large payloads",
 			)
 
 			let dst: List[U8] = List[U8].WithCapacity(3 + n)
@@ -2299,7 +2299,7 @@ fun TestReadEventLargeFramesAcrossFragmentedReceives(t: ^testing.Test) {
 		Frame.NewMasked(true, .Binary, key, bigA),
 		Frame.NewMasked(true, .Text, key, smallB),
 		Frame.NewMasked(true, .Binary, key, bigB),
-		Frame.NewMasked(true, .Text, key, smallC)
+		Frame.NewMasked(true, .Text, key, smallC),
 	]
 	let wire: List[U8] = List[U8].WithCapacity(140100)
 	var fi = 0
@@ -2458,7 +2458,7 @@ fun TestMaskXorUnrolledMatchesScalarAllLengthsAndOffsets(t: ^testing.Test) {
 			t.Equal(masked.Len(), n)
 			t.Assert(
 				BytesEqualForTest(masked, expected),
-				"MaskSlice mismatch at len=" + n.ToString() + " off=" + srcOff.ToString()
+				"MaskSlice mismatch at len=" + n.ToString() + " off=" + srcOff.ToString(),
 			)
 
 			// MaskInto into non-aligned destination tail preserves existing prefix.
@@ -2479,7 +2479,7 @@ fun TestMaskXorUnrolledMatchesScalarAllLengthsAndOffsets(t: ^testing.Test) {
 			t.Assert(
 				BytesEqualForTest(appended, expected),
 				"MaskInto mismatch at len=" + n.ToString() + " srcOff=" + srcOff.ToString() +
-					" dstOff=" + dstOff.ToString()
+					" dstOff=" + dstOff.ToString(),
 			)
 
 			// ApplyMask symmetry over the full masked slice restores the original input bytes.
@@ -2603,7 +2603,7 @@ fun TestEncodePemBlock(label: String, der: Slice[U8]) -> String {
 }
 
 /// Builds a self-signed DER X.509 v3 Ed25519 certificate for `localhost` / `127.0.0.1` (valid 2020..2035).
-fun BuildTestSelfSignedTlsConfig() -> struct(tls.TlsServerConfig, String) {
+fun BuildTestSelfSignedTlsConfig() -> struct(tls.ServerConfig, String) {
 	var seed: Array[U8, 32] = Array.Zero()
 	seed[0] = 0x13u8
 	seed[1] = 0x37u8
@@ -2631,7 +2631,7 @@ fun BuildTestSelfSignedTlsConfig() -> struct(tls.TlsServerConfig, String) {
 	TestDerPushSlice(bcExtBody, TestDerWrap(0x06u8, b"\x55\x1d\x13").AsSlice())
 	TestDerPushSlice(
 		bcExtBody,
-		TestDerWrap(0x04u8, TestDerWrap(0x30u8, TestDerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice()
+		TestDerWrap(0x04u8, TestDerWrap(0x30u8, TestDerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice(),
 	)
 	let bcExt = TestDerWrap(0x30u8, bcExtBody.AsSlice())
 	let sanNames = List[U8].WithCapacity(24)
@@ -2665,7 +2665,7 @@ fun BuildTestSelfSignedTlsConfig() -> struct(tls.TlsServerConfig, String) {
 	TestDerPushSlice(certBody, TestDerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
 	let certDer = TestDerWrap(0x30u8, certBody.AsSlice())
 	let certPem = TestEncodePemBlock("CERTIFICATE", certDer.AsSlice())
-	let cfg = tls.TlsServerConfig{
+	let cfg = tls.ServerConfig{
 		certChainDer: [certDer]
 		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
 		alpn: ["http/1.1"]
@@ -2677,7 +2677,7 @@ fun BuildTestSelfSignedTlsConfig() -> struct(tls.TlsServerConfig, String) {
 @Test
 fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
 	let pair = BuildTestSelfSignedTlsConfig()
-	var srvCfg = pair.0
+	let srvCfg = pair.0
 	let certPem = pair.1
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
@@ -2737,7 +2737,7 @@ fun TestLoopbackWssSelfSignedEd25519Handshake(t: ^testing.Test) {
 }
 
 @When(BuildTarget.HAS_NET)
-fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts: ConnectOptions, label: String) {
+fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.ServerConfig, opts: ConnectOptions, label: String) {
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
@@ -2774,7 +2774,7 @@ fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts
 					e.message.Contains("host") || e.message.Contains("name") ||
 					e.message.Contains("verify") || e.message.Contains("SAN") ||
 					e.message.Contains("unknown"),
-				label + " expected certificate/hostname error, got: " + e.ToString()
+				label + " expected certificate/hostname error, got: " + e.ToString(),
 			)
 		}
 	}
@@ -2786,7 +2786,7 @@ fun TestWssRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, opts
 @Test
 fun TestLoopbackWssRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
 	let pair = BuildTestSelfSignedTlsConfig()
-	var srvCfg = pair.0
+	let srvCfg = pair.0
 	let certPem = pair.1
 
 	// Untrusted self-signed cert: system roots (empty rootCaPem) must reject.
@@ -2825,10 +2825,10 @@ fun BenchWsMaskSlice1KB(b: ^testing.Bench) {
 	let payload = BenchMakePayload(1024)
 	let key = BenchMakeMaskKey()
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let out = MaskSlice(payload, 0, payload.Len(), key)
 		b.Keep(out.Len())
-	})
+	}
 }
 
 @Bench
@@ -2836,10 +2836,10 @@ fun BenchWsMaskSlice64KB(b: ^testing.Bench) {
 	let payload = BenchMakePayload(65536)
 	let key = BenchMakeMaskKey()
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let out = MaskSlice(payload, 0, payload.Len(), key)
 		b.Keep(out.Len())
-	})
+	}
 }
 
 @Bench
@@ -2848,17 +2848,17 @@ fun BenchWsMaskInto64KB(b: ^testing.Bench) {
 	let key = BenchMakeMaskKey()
 	let dst: List[U8] = List[U8].WithCapacity(payload.Len())
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		dst.Clear()
 		MaskInto(dst, payload, 0, payload.Len(), key)
 		b.Keep(dst.Len())
-	})
+	}
 }
 
 @Test
 fun TestDiffEncodeSliceIntoMatchesEncodeFrame(t: ^testing.Test) {
 	let lengths: List[I64] = [
-		0, 1, 2, 3, 4, 7, 8, 15, 31, 32, 33, 64, 125, 126, 127, 128, 1024, 65535, 65536
+		0, 1, 2, 3, 4, 7, 8, 15, 31, 32, 33, 64, 125, 126, 127, 128, 1024, 65535, 65536,
 	]
 	let opcodes: List[Opcode] = [.Text, .Binary]
 	var cases: I64 = 0
@@ -2917,7 +2917,7 @@ fun TestDiffEncodeSliceIntoMatchesEncodeFrame(t: ^testing.Test) {
 					}
 					t.Assert(
 						BytesEqualForTest(dstSrv, expected),
-						"EncodeServerFrameInto mismatch for len=" + n.ToString()
+						"EncodeServerFrameInto mismatch for len=" + n.ToString(),
 					)
 				}
 				cases += 1
@@ -3091,7 +3091,7 @@ fun TestSendPreEncodedValidationAndRoundTrip(t: ^testing.Test) {
 	// Server must reject truncated (<2B) and masked frames on all three APIs.
 	let truncated: List[U8] = [0x81 as U8]
 	let maskedFrame: List[U8] = [
-		0x81 as U8, 0x80 as U8, 0x11 as U8, 0x22 as U8, 0x33 as U8, 0x44 as U8
+		0x81 as U8, 0x80 as U8, 0x11 as U8, 0x22 as U8, 0x33 as U8, 0x44 as U8,
 	]
 	let badTruncBatch: List[List[U8]] = [validFrame, truncated]
 	let badMaskBatch: List[List[U8]] = [validFrame, maskedFrame]
@@ -3512,13 +3512,13 @@ fun BenchWsEncodeSliceInto1KBMasked(b: ^testing.Bench) {
 	let key = BenchMakeMaskKey()
 	let dst: List[U8] = List[U8].WithCapacity(1040)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		dst.Clear()
 		match EncodeSliceInto(dst, true, .Binary, true, key, payload.AsSlice()) {
 			.Ok(_) => b.Keep(dst.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -3527,13 +3527,13 @@ fun BenchWsEncodeSliceInto64KBMasked(b: ^testing.Bench) {
 	let key = BenchMakeMaskKey()
 	let dst: List[U8] = List[U8].WithCapacity(65560)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		dst.Clear()
 		match EncodeSliceInto(dst, true, .Binary, true, key, payload.AsSlice()) {
 			.Ok(_) => b.Keep(dst.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -3542,11 +3542,11 @@ fun BenchWsMaskSliceInto64KB(b: ^testing.Bench) {
 	let key = BenchMakeMaskKey()
 	let dst: List[U8] = List[U8].WithCapacity(payload.Len())
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		dst.Clear()
 		MaskSliceInto(dst, payload.AsSlice(), key)
 		b.Keep(dst.Len())
-	})
+	}
 }
 
 fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8], msg: String) -> Bool {
@@ -3601,7 +3601,7 @@ fun TestDiffMaskSimdVsScalarRandom256(t: ^testing.Test) {
 				t,
 				gotSimd,
 				gotScalar,
-				"case " + caseIdx.ToString() + " off=" + offset.ToString() + " len=" + length.ToString()
+				"case " + caseIdx.ToString() + " off=" + offset.ToString() + " len=" + length.ToString(),
 			) {
 			return
 		}
@@ -3632,7 +3632,7 @@ fun TestDiffMaskSimdVsScalarRandom256(t: ^testing.Test) {
 @Test
 fun TestAcceptHijackedOverHttpServer(t: ^testing.Test) {
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
-	var srv = match http.Server.Bind(addr, http.ServerOptions{}) {
+	var srv = match http.Server.Bind(addr, http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("http.Server.Bind failed: " + e.ToString())
@@ -3754,7 +3754,7 @@ fun TestMaskInPlaceMatchesScalarAndRoundTrips(t: ^testing.Test) {
 					t,
 					buf,
 					orig,
-					"MaskInPlace roundtrip len=" + n.ToString() + " start=" + s.ToString()
+					"MaskInPlace roundtrip len=" + n.ToString() + " start=" + s.ToString(),
 				) {
 				return
 			}
@@ -3940,7 +3940,7 @@ fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badName }) {
 		.Err(e) => t.Assert(
 			e.message.Contains("CR, LF, or NUL"),
-			"expected CRLF header name error, got: " + e.ToString()
+			"expected CRLF header name error, got: " + e.ToString(),
 		)
 		.Ok(c) => {
 			var cc = c
@@ -3952,7 +3952,7 @@ fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 	match ConnectWithOptions("ws://127.0.0.1:1/test", ConnectOptions{ headers: badNul }) {
 		.Err(e) => t.Assert(
 			e.message.Contains("CR, LF, or NUL"),
-			"expected NUL header value error, got: " + e.ToString()
+			"expected NUL header value error, got: " + e.ToString(),
 		)
 		.Ok(c) => {
 			var cc = c
@@ -3966,7 +3966,7 @@ fun TestConnectOptionsHeadersValidation(t: ^testing.Test) {
 @Test
 fun TestLoopbackWssConnectOptionsWithHeaders(t: ^testing.Test) {
 	let pair = BuildTestSelfSignedTlsConfig()
-	var srvCfg = pair.0
+	let srvCfg = pair.0
 	let certPem = pair.1
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
@@ -4173,7 +4173,7 @@ fun TestSplitPlainDualCoroutineFullDuplexRace(t: ^testing.Test) {
 @Test
 fun TestSplitPlainRejectsTls(t: ^testing.Test) {
 	let pair = BuildTestSelfSignedTlsConfig()
-	var srvCfg = pair.0
+	let srvCfg = pair.0
 	let certPem = pair.1
 	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
@@ -4201,7 +4201,7 @@ fun TestSplitPlainRejectsTls(t: ^testing.Test) {
 	}
 	var client = match ConnectWithOptions(
 		"wss://127.0.0.1:" + port.ToString() + "/tls",
-		ConnectOptions{ serverName: "localhost"; rootCaPem: certPem }
+		ConnectOptions{ serverName: "localhost"; rootCaPem: certPem },
 	) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -4265,7 +4265,7 @@ fun TestWsStructuredErrors(t: ^testing.Test) {
 	match BuildClosePayload(1005, "") {
 		.Err(e) => t.Assert(
 			e.kind == .InvalidInput,
-			"expected InvalidInput for reserved close code, got: " + e.ToString()
+			"expected InvalidInput for reserved close code, got: " + e.ToString(),
 		)
 		.Ok(_) => t.Fail("BuildClosePayload should reject 1005")
 	}
@@ -4285,10 +4285,10 @@ fun BenchWsMaskInPlace64KB(b: ^testing.Bench) {
 	let buf = BenchMakePayload(65536)
 	let key = BenchMakeMaskKey()
 	b.SetBytes(buf.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		MaskInPlace(buf, 0, buf.Len(), key)
 		b.Keep(buf[0] as I64)
-	})
+	}
 }
 
 @Bench
@@ -4299,11 +4299,11 @@ fun BenchWsDecodeFrameInto64KBMasked(b: ^testing.Bench) {
 	_ = EncodeSliceInto(wire, true, .Binary, true, key, payload.AsSlice())
 	let dst: List[U8] = List[U8].WithCapacity(65536)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		dst.Clear()
 		match DecodeFrameInto(dst, wire.AsSlice(), 0, true, 1048576) {
 			.Ok(.Some(pair)) => b.Keep(pair.1)
 			_ => b.Keep(0)
 		}
-	})
+	}
 }

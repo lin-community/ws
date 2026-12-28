@@ -41,7 +41,7 @@ fun AcceptUpgradeTransportWithOptions(
 	var transport: Transport,
 	req: http.Request,
 	leftover: List[U8],
-	opts: AcceptOptions
+	opts: AcceptOptions,
 ) -> Conn ! WsError {
 	let earlyData = match ExtractEarlyData(req, opts.earlyDataHeader, opts.subprotocol) {
 		.Ok(ed) => ed
@@ -95,7 +95,7 @@ pub fun AcceptHijackedWithOptions(
 	conn: http.Conn,
 	req: http.Request,
 	leftover: List[U8],
-	opts: AcceptOptions
+	opts: AcceptOptions,
 ) -> Conn ! WsError {
 	var transport = Transport.Hijacked(conn)
 	AcceptUpgradeTransportWithOptions(.None, var transport, req, leftover, opts)
@@ -110,7 +110,7 @@ pub fun AcceptHijackedWithProtocol(
 	conn: http.Conn,
 	req: http.Request,
 	leftover: List[U8],
-	subprotocol: String
+	subprotocol: String,
 ) -> Conn ! WsError {
 	AcceptHijackedWithOptions(conn, req, leftover, AcceptOptions{ subprotocol: subprotocol })
 }
@@ -142,7 +142,7 @@ pub fun AcceptUpgradeCustom(
 	custom: WsCustomTransport,
 	req: http.Request,
 	leftover: List[U8],
-	opts: AcceptOptions
+	opts: AcceptOptions,
 ) -> Conn ! WsError {
 	var transport = Transport.Custom(custom)
 	AcceptUpgradeTransportWithOptions(.None, var transport, req, leftover, opts)
@@ -151,7 +151,7 @@ pub fun AcceptUpgradeCustom(
 fun AcceptWithTransportAndOptions(
 	stream: ?net.TcpStream,
 	var transport: Transport,
-	opts: AcceptOptions
+	opts: AcceptOptions,
 ) -> Conn ! WsError {
 	let headPair = match ReadHttpHeadAndLeftoverTransport(var transport, 16384) {
 		.Ok(p) => p
@@ -197,12 +197,12 @@ pub fun AcceptStream(conn: net.TcpStream) -> Conn ! WsError {
 @When(BuildTarget.HAS_NET)
 pub fun AcceptStreamTlsWithOptions(
 	conn: net.TcpStream,
-	serverConfig: tls.TlsServerConfig,
-	opts: AcceptOptions
+	serverConfig: tls.ServerConfig,
+	opts: AcceptOptions,
 ) -> Conn ! WsError {
 	var stream = conn
 	_ = stream.SetNoDelay(true)
-	let tlsStream = match tls.TlsStream.AcceptWith(stream, serverConfig) {
+	let tlsStream = match tls.Stream.AcceptWith(stream, serverConfig) {
 		.Ok(s) => s
 		.Err(e) => {
 			stream.Close()
@@ -220,7 +220,7 @@ pub fun AcceptStreamTlsWithOptions(
 /// Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
 /// WebSocket HTTP upgrade over the encrypted transport.
 @When(BuildTarget.HAS_NET)
-pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.TlsServerConfig) -> Conn ! WsError {
+pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.ServerConfig) -> Conn ! WsError {
 	AcceptStreamTlsWithOptions(conn, serverConfig, AcceptOptions{})
 }
 

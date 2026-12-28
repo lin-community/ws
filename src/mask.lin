@@ -10,7 +10,7 @@ fun MaskKeyU8x16(maskKey: Array[U8, 4]) -> simd.U8x16 {
 	let ka: Array[U8, 16] = [
 		maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2],
 		maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1],
-		maskKey[2], maskKey[3]
+		maskKey[2], maskKey[3],
 	]
 	simd.U8x16{ lanes: ka }
 }
@@ -225,7 +225,7 @@ pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
 @When(BuildTarget.HAS_THREADS &&
 	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)))
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
-	let raw = match rand.RandomBytes(4) {
+	let raw = match rand.Bytes(4) {
 		.Ok(v) => v
 		.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 	}
@@ -244,7 +244,7 @@ pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 @When(!BuildTarget.HAS_THREADS &&
 	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)))
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
-	let raw = match rand.RandomBytes(4) {
+	let raw = match rand.Bytes(4) {
 		.Ok(v) => v
 		.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 	}

@@ -12,7 +12,7 @@ def Conn {
 	fun ReadTransport(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
 		match self.transport {
 			.Some(t0) => {
-				var t = t0
+				let t = t0
 				let res = t.ReadInto(buf, max)
 				self.transport = .Some(t)
 				res
@@ -20,7 +20,7 @@ def Conn {
 			.None => {
 				match self.stream {
 					.Some(s) => {
-						var t = Transport.Plain(s)
+						let t = Transport.Plain(s)
 						t.ReadInto(buf, max)
 					}
 					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
@@ -32,7 +32,7 @@ def Conn {
 	fun WriteTransportListLocked(var self, data: List[U8]) -> Unit ! io.IoError {
 		match self.transport {
 			.Some(t0) => {
-				var t = t0
+				let t = t0
 				let r = t.WriteBytes(data)
 				self.transport = .Some(t)
 				r
@@ -40,7 +40,7 @@ def Conn {
 			.None => {
 				match self.stream {
 					.Some(s) => {
-						var t = Transport.Plain(s)
+						let t = Transport.Plain(s)
 						t.WriteBytes(data)
 					}
 					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
@@ -52,7 +52,7 @@ def Conn {
 	fun WriteTransportSliceLocked(var self, data: Slice[U8]) -> Unit ! io.IoError {
 		match self.transport {
 			.Some(t0) => {
-				var t = t0
+				let t = t0
 				let r = t.WriteAll(data)
 				self.transport = .Some(t)
 				r
@@ -60,7 +60,7 @@ def Conn {
 			.None => {
 				match self.stream {
 					.Some(s) => {
-						var t = Transport.Plain(s)
+						let t = Transport.Plain(s)
 						t.WriteAll(data)
 					}
 					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
@@ -76,7 +76,7 @@ def Conn {
 		masked: Bool,
 		explicitMaskKey: Array[U8, 4],
 		useConnMask: Bool,
-		payload: Slice[U8]
+		payload: Slice[U8],
 	) -> Unit ! WsError {
 		if self.IsClosed() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
@@ -128,7 +128,7 @@ def Conn {
 		var self,
 		frames: Slice[List[U8]],
 		buf: List[U8],
-		chunkLimit: I64
+		chunkLimit: I64,
 	) -> Unit ! io.IoError {
 		buf.Clear()
 		let count = frames.Len()
@@ -245,7 +245,7 @@ def Conn {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
 		match self.transport {
 			.Some(t0) => {
-				var t = t0
+				let t = t0
 				t.SetReadTimeoutMs(timeoutMs)
 				self.transport = .Some(t)
 			}
@@ -266,7 +266,7 @@ def Conn {
 		let timeoutMs = if ms > 0 { ms } else { 0 }
 		match self.transport {
 			.Some(t0) => {
-				var t = t0
+				let t = t0
 				t.SetWriteTimeoutMs(timeoutMs)
 				self.transport = .Some(t)
 			}
@@ -512,7 +512,7 @@ def Conn {
 		if shouldClose {
 			match self.transport {
 				.Some(t0) => {
-					var t = t0
+					let t = t0
 					t.Close()
 					self.transport = .Some(t)
 				}
@@ -669,7 +669,7 @@ def Conn {
 							self.readBuf.AsSlice(),
 							self.readPos,
 							!self.isClient,
-							self.maxFrameBytes
+							self.maxFrameBytes,
 						) {
 							.Ok(.Some(pair)) => pair
 							.Ok(.None) => {
@@ -692,7 +692,7 @@ def Conn {
 										self.isClient,
 										Array[U8, 4].Zero(),
 										true,
-										self.frameScratch.AsSlice()
+										self.frameScratch.AsSlice(),
 									) {
 										.Ok(_) => {}
 										.Err(e) => {
@@ -726,7 +726,7 @@ def Conn {
 						if inProgress {
 							let e = WsError.New(
 								.Protocol,
-								"ws: unexpected new data frame while fragmented message is incomplete"
+								"ws: unexpected new data frame while fragmented message is incomplete",
 							)
 							self.FailProtocol(e)
 							return .Err(e)
@@ -759,7 +759,7 @@ def Conn {
 						if !inProgress {
 							let e = WsError.New(
 								.Protocol,
-								"ws: unexpected Continuation frame without active fragmented message"
+								"ws: unexpected Continuation frame without active fragmented message",
 							)
 							self.FailProtocol(e)
 							return .Err(e)
@@ -767,7 +767,7 @@ def Conn {
 						if self.maxFrameBytes >= 0 && dst.Len() + hdr.payloadLen > self.maxFrameBytes {
 							let e = WsError.New(
 								.LimitExceeded,
-								"ws: reassembled fragmented message exceeds maxMessageBytes limit"
+								"ws: reassembled fragmented message exceeds maxMessageBytes limit",
 							)
 							self.FailProtocol(e)
 							return .Err(e)

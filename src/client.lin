@@ -43,7 +43,7 @@ fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! WsError {
 		return .Err(WsError.New(.Io, "ws: failed to resolve host: " + u.host))
 	}
 	let connectTimeoutMs = if timeoutMs > 0 { timeoutMs } else { 10000 }
-	let connectOpts = net.ConnectOptions{
+	let connectOpts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(connectTimeoutMs)
 		noDelay: true
 		keepAlive: false
@@ -78,7 +78,7 @@ fun ParseRootCaPem(pem: String) -> List[crypto.X509Cert] ! WsError {
 	.Ok(roots)
 }
 
-fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! WsError {
+fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.Config ! WsError {
 	let verifyName = if opts.serverName != "" {
 		opts.serverName
 	} else {
@@ -89,7 +89,7 @@ fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! Ws
 	} else {
 		[]
 	}
-	.Ok(tls.TlsConfig{
+	.Ok(tls.Config{
 		serverName: verifyName
 		alpn: ["http/1.1"]
 		customRoots: roots
@@ -103,7 +103,7 @@ fun HandshakeOverTransport(
 	var transport: Transport,
 	u: WsUrl,
 	opts: ConnectOptions,
-	extraHeaders: Map[String, String]
+	extraHeaders: Map[String, String],
 ) -> Conn ! WsError {
 	let key = match GenerateClientKeySecure() {
 		.Ok(k) => k
@@ -120,7 +120,7 @@ fun HandshakeOverTransport(
 		opts.subprotocol,
 		extraHeaders,
 		opts.earlyDataHeader,
-		opts.earlyData.AsSlice()
+		opts.earlyData.AsSlice(),
 	)
 	match transport.WriteAll(reqWire.Bytes()) {
 		.Ok(_) => {}
@@ -168,7 +168,7 @@ fun HandshakeOverTransport(
 fun ConnectWithOptionsAndHeaders(
 	wsUrl: String,
 	opts: ConnectOptions,
-	extraHeaders: Map[String, String]
+	extraHeaders: Map[String, String],
 ) -> Conn ! WsError {
 	let u = try ParseWsUrl(wsUrl)
 	try ValidateExtraHeaders(extraHeaders)
@@ -206,7 +206,7 @@ fun ConnectWithOptionsAndHeaders(
 				return .Err(e)
 			}
 		}
-		var tlsStream = match tls.TlsStream.ConnectWith(tcp, tlsCfg) {
+		var tlsStream = match tls.Stream.ConnectWith(tcp, tlsCfg) {
 			.Ok(s) => s
 			.Err(e) => {
 				tcpAlias.Close()

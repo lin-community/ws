@@ -29,7 +29,7 @@ pub fun DecodeFrameHeader(
 	buf: Slice[U8],
 	offset: I64,
 	requireMasked: Bool,
-	maxPayloadBytes: I64
+	maxPayloadBytes: I64,
 ) -> ?FrameHeader ! WsError {
 	let bufLen = buf.Len()
 	if offset < 0 || offset > bufLen {
@@ -165,7 +165,7 @@ pub fun DecodeFrameInto(
 	buf: Slice[U8],
 	offset: I64,
 	requireMasked: Bool,
-	maxPayloadBytes: I64
+	maxPayloadBytes: I64,
 ) -> ?struct(FrameMeta, I64) ! WsError {
 	let hdr = match try DecodeFrameHeader(buf, offset, requireMasked, maxPayloadBytes) {
 		.Some(h) => h

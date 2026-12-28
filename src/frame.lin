@@ -169,7 +169,7 @@ fun AppendFrameHeaderBytes(
 	opcode: Opcode,
 	masked: Bool,
 	maskKey: Array[U8, 4],
-	payloadLen: I64
+	payloadLen: I64,
 ) {
 	let n = payloadLen
 	let finBit = if fin { 0x80 } else { 0x00 }
@@ -239,7 +239,7 @@ pub fun EncodeSliceInto(
 	opcode: Opcode,
 	masked: Bool,
 	maskKey: Array[U8, 4],
-	payload: Slice[U8]
+	payload: Slice[U8],
 ) -> Unit ! WsError {
 	try ValidateSliceForSend(fin, opcode, payload)
 	let n = payload.Len()
@@ -306,7 +306,7 @@ pub fun DecodeFrameAt(
 	buf: List[U8],
 	offset: I64,
 	requireMasked: Bool,
-	maxPayloadBytes: I64
+	maxPayloadBytes: I64,
 ) -> ?struct(Frame, I64) ! WsError {
 	let bufLen = buf.Len()
 	let hdr = match try DecodeFrameHeader(buf.AsSlice(), offset, requireMasked, maxPayloadBytes) {

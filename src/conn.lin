@@ -43,7 +43,7 @@ fun MaybeShrinkWriteBuf(st: ^ConnWriteState) {
 @When(BuildTarget.HAS_NET)
 fun NextMaskKeyFromState(st: ^ConnWriteState) -> Array[U8, 4] ! WsError {
 	if st.maskPoolPos + 4 > st.maskPool.Len() {
-		let fresh = match rand.RandomBytes(CONN_MASK_POOL_BYTES) {
+		let fresh = match rand.Bytes(CONN_MASK_POOL_BYTES) {
 			.Ok(v) => v
 			.Err(e) => return .Err(WsError.New(.Io, "ws: failed to obtain CSPRNG bytes for WebSocket masking key: " + e.ToString()))
 		}
@@ -162,12 +162,12 @@ pub struct ConnWriter {
 @When(BuildTarget.HAS_NET)
 def ConnWriter {
 	fun WritePlainListLocked(self, data: List[U8]) -> Unit ! io.IoError {
-		var t = Transport.Plain(self.stream)
+		let t = Transport.Plain(self.stream)
 		t.WriteBytes(data)
 	}
 
 	fun WritePlainSliceLocked(self, data: Slice[U8]) -> Unit ! io.IoError {
-		var t = Transport.Plain(self.stream)
+		let t = Transport.Plain(self.stream)
 		t.WriteAll(data)
 	}
 
@@ -178,7 +178,7 @@ def ConnWriter {
 		masked: Bool,
 		explicitMaskKey: Array[U8, 4],
 		useConnMask: Bool,
-		payload: Slice[U8]
+		payload: Slice[U8],
 	) -> Unit ! WsError {
 		if self.writeState.closed.Load() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))

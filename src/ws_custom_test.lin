@@ -11,7 +11,7 @@ fun WrapTcpAsCustom(
 	tcp: net.TcpStream,
 	timeoutCalls: ^atomic.I64,
 	lastTimeoutMs: ^atomic.I64,
-	closeCalls: ^atomic.I64
+	closeCalls: ^atomic.I64,
 ) -> WsCustomTransport {
 	WsCustomTransport{
 		readInto: (buf, max) => {
@@ -292,7 +292,7 @@ fun TestCustomUpgradeHeadersAndEarlyDataE2E(t: ^testing.Test) {
 	var client = match ConnectCustom(
 		WrapTcpAsCustom(cliTcp, dummy4, dummy5, dummy6),
 		"ws://127.0.0.1:" + port.ToString() + "/ed",
-		ConnectOptions{ headers: reqHeaders; earlyData: edBytes }
+		ConnectOptions{ headers: reqHeaders; earlyData: edBytes },
 	) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -446,7 +446,7 @@ fun TestEarlyDataCodecAndHeaderValidation(t: ^testing.Test) {
 	let badRespStr = BytesToString(badRespBuf)
 	t.Assert(
 		badRespStr.StartsWith("HTTP/1.1 400 Bad Request"),
-		"expected 400 Bad Request for invalid early-data, got: " + badRespStr
+		"expected 400 Bad Request for invalid early-data, got: " + badRespStr,
 	)
 	badEdTcp.Close()
 	t.Equal(badEdSrvTask.Join(), "invalid_input")
@@ -462,7 +462,7 @@ fun TestEarlyDataCodecAndHeaderValidation(t: ^testing.Test) {
 		"chat.v1",
 		[:],
 		"Sec-WebSocket-Protocol",
-		edPayload.AsSlice()
+		edPayload.AsSlice(),
 	)
 	let req = match http.ParseRequest(rawReq) {
 		.Ok(r) => r

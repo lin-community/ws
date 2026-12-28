@@ -1,5 +1,5 @@
 //! Unified `Plain | Tls | Hijacked | Custom` WebSocket transport over `std.net.TcpStream`,
-//! `std.tls.TlsStream`, `std.http.Conn`, and pluggable `WsCustomTransport` closures.
+//! `std.tls.Stream`, `std.http.Conn`, and pluggable `WsCustomTransport` closures.
 
 @file:When(BuildTarget.HAS_NET)
 
@@ -21,7 +21,7 @@ pub struct WsCustomTransport {
 /// Underlying byte transport for a WebSocket connection.
 pub enum Transport {
 	Plain(net.TcpStream)
-	Tls(tls.TlsStream)
+	Tls(tls.Stream)
 	Hijacked(http.Conn)
 	Custom(WsCustomTransport)
 }
@@ -59,7 +59,7 @@ def Transport {
 		}
 	}
 
-	/// Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.TlsStream`, or `std.http.Conn`.
+	/// Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.Stream`, or `std.http.Conn`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
 		let total = data.Len()
 		if total == 0 {
