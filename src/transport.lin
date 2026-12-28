@@ -1,5 +1,5 @@
-//! Unified `Plain | Tls | Hijacked` WebSocket transport over `std.net.TcpStream`, `std.tls.TlsStream`,
-//! and `std.http.Conn`.
+//! Unified `Plain | Tls | Hijacked | Custom` WebSocket transport over `std.net.TcpStream`,
+//! `std.tls.TlsStream`, `std.http.Conn`, and pluggable `WsCustomTransport` closures.
 
 @file:When(BuildTarget.HAS_NET)
 
@@ -9,17 +9,29 @@ import std.net
 import std.time
 import std.tls
 
+/// Pluggable byte stream adapter for custom WebSocket transports
+/// (e.g. community `tls` uTLS/REALITY, `smart-socket` Hijack streams, or in-memory test pipes).
+pub struct WsCustomTransport {
+	pub readInto: (List[U8], I64) -> I64 ! io.IoError
+	pub writeAll: (Slice[U8]) -> Unit ! io.IoError
+	pub setReadTimeoutMs: (I64) -> Unit
+	pub close: () -> Unit
+}
+
 /// Underlying byte transport for a WebSocket connection.
 pub enum Transport {
 	Plain(net.TcpStream)
 	Tls(tls.TlsStream)
 	Hijacked(http.Conn)
+	Custom(WsCustomTransport)
 }
 
 def Transport {
 	/// Reads up to `max` bytes, appending directly into `buf` (zero-copy receive path).
 	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max <= 0 { return .Ok(0) }
+		if max <= 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
@@ -39,13 +51,20 @@ def Transport {
 				*self = .Hijacked(h)
 				res
 			}
+			.Custom(c0) => {
+				let res = c0.readInto(buf, max)
+				*self = .Custom(c0)
+				res
+			}
 		}
 	}
 
 	/// Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.TlsStream`, or `std.http.Conn`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
 		let total = data.Len()
-		if total == 0 { return .Ok(.()) }
+		if total == 0 {
+			return .Ok(.())
+		}
 		var off: I64 = 0
 		match *self {
 			.Plain(tcp0) => {
@@ -105,6 +124,11 @@ def Transport {
 				*self = .Hijacked(h)
 				.Ok(.())
 			}
+			.Custom(c0) => {
+				let res = c0.writeAll(data)
+				*self = .Custom(c0)
+				res
+			}
 		}
 	}
 
@@ -120,7 +144,11 @@ def Transport {
 
 	/// Sets the receive timeout in milliseconds (`0` disables).
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		let d = if ms > 0 { time.Duration.FromMillis(ms) } else { time.Duration.Zero() }
+		let d = if ms > 0 {
+			time.Duration.FromMillis(ms)
+		} else {
+			time.Duration.Zero()
+		}
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
@@ -137,12 +165,20 @@ def Transport {
 				h.SetReadTimeout(d)
 				*self = .Hijacked(h)
 			}
+			.Custom(c0) => {
+				c0.setReadTimeoutMs(ms)
+				*self = .Custom(c0)
+			}
 		}
 	}
 
 	/// Sets the send timeout in milliseconds (`0` disables).
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		let d = if ms > 0 { time.Duration.FromMillis(ms) } else { time.Duration.Zero() }
+		let d = if ms > 0 {
+			time.Duration.FromMillis(ms)
+		} else {
+			time.Duration.Zero()
+		}
 		match *self {
 			.Plain(tcp0) => {
 				var tcp = tcp0
@@ -158,6 +194,9 @@ def Transport {
 				var h = h0
 				h.SetWriteTimeout(d)
 				*self = .Hijacked(h)
+			}
+			.Custom(c0) => {
+				*self = .Custom(c0)
 			}
 		}
 	}
@@ -186,6 +225,10 @@ def Transport {
 				h.Close()
 				*self = .Hijacked(h)
 			}
+			.Custom(c0) => {
+				c0.close()
+				*self = .Custom(c0)
+			}
 		}
 	}
 
@@ -204,12 +247,22 @@ def Transport {
 			_ => false
 		}
 	}
+
+	/// Returns `true` when this transport wraps a pluggable `WsCustomTransport`.
+	pub fun IsCustom(self) -> Bool {
+		match self {
+			.Custom(_) => true
+			_ => false
+		}
+	}
 }
 
 /// Sends all bytes of a `String` over a plain `TcpStream` using `io.WriteAll`.
 @When(BuildTarget.HAS_NET)
 fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! WsError {
-	if data.Len() == 0 { return .Ok(.()) }
+	if data.Len() == 0 {
+		return .Ok(.())
+	}
 	var tcp = stream
 	match io.WriteAll[net.TcpStream](var tcp, data.Bytes()) {
 		.Ok(_) => .Ok(.())
@@ -220,7 +273,9 @@ fun SendAllString(stream: net.TcpStream, data: String) -> Unit ! WsError {
 /// Sends all bytes of a `List[U8]` over a plain `TcpStream` using zero-copy `io.WriteAll`.
 @When(BuildTarget.HAS_NET)
 fun SendAllBytesTcp(stream: net.TcpStream, data: List[U8]) -> Unit ! WsError {
-	if data.Len() == 0 { return .Ok(.()) }
+	if data.Len() == 0 {
+		return .Ok(.())
+	}
 	var tcp = stream
 	match io.WriteAll[net.TcpStream](var tcp, data.AsSlice()) {
 		.Ok(_) => .Ok(.())

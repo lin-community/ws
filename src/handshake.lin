@@ -8,16 +8,20 @@ import std.strings
 // --- Pure-Lin FIPS 180-4 SHA-1 & RFC 6455 Opening Handshake ---
 
 fun Sha1Rotl32(x: U64, n: U64) -> U64 {
-	let v = x & 0xFFFFFFFF as U64
-	(v << n | v >> 32 as U64 - n) & 0xFFFFFFFF as U64
+	let v = x & (0xFFFFFFFF as U64)
+	((v << n) | (v >> (32 as U64 - n))) & (0xFFFFFFFF as U64)
 }
 
 fun Sha1PaddedByte(data: String, msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
-	if idx < msgLen { return data.ByteAt(idx) }
-	if idx == msgLen { return 0x80 as U8 }
+	if idx < msgLen {
+		return data.ByteAt(idx)
+	}
+	if idx == msgLen {
+		return 0x80 as U8
+	}
 	if idx >= totalBytes - 8 {
 		let shift = ((totalBytes - 1 - idx) * 8) as U64
-		return (bitLen >> shift & 0xFF as U64) as U8
+		return ((bitLen >> shift) & (0xFF as U64)) as U8
 	}
 	0 as U8
 }
@@ -47,7 +51,7 @@ pub fun Sha1Bytes(data: String) -> List[U8] {
 			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
 			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
 			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
-			words[t] = b0 << 24 as U64 | b1 << 16 as U64 | b2 << 8 as U64 | b3
+			words[t] = (b0 << (24 as U64)) | (b1 << (16 as U64)) | (b2 << (8 as U64)) | b3
 			t += 1
 		}
 		for t < 80 {
@@ -67,13 +71,13 @@ pub fun Sha1Bytes(data: String) -> List[U8] {
 			var f: U64 = 0 as U64
 			var k: U64 = 0 as U64
 			if i < 20 {
-				f = b & c | (b ^ mask32) & d
+				f = (b & c) | ((b ^ mask32) & d)
 				k = 0x5A827999 as U64
 			} else if i < 40 {
 				f = b ^ c ^ d
 				k = 0x6ED9EBA1 as U64
 			} else if i < 60 {
-				f = b & c | b & d | c & d
+				f = (b & c) | (b & d) | (c & d)
 				k = 0x8F1BBCDC as U64
 			} else {
 				f = b ^ c ^ d
@@ -106,10 +110,10 @@ pub fun Sha1Bytes(data: String) -> List[U8] {
 	var wi = 0
 	for wi < 5 {
 		let w = hs[wi]
-		out.Push((w >> 24 as U64 & 0xFF as U64) as U8)
-		out.Push((w >> 16 as U64 & 0xFF as U64) as U8)
-		out.Push((w >> 8 as U64 & 0xFF as U64) as U8)
-		out.Push((w & 0xFF as U64) as U8)
+		out.Push(((w >> (24 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((w >> (16 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((w >> (8 as U64)) & (0xFF as U64)) as U8)
+		out.Push((w & (0xFF as U64)) as U8)
 		wi += 1
 	}
 	out
@@ -148,13 +152,13 @@ pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 	var i = 0
 	for i < 8 {
 		let shift = ((7 - i) * 8) as U64
-		sb.AppendByte((hi >> shift & 0xFF as U64) as U8)
+		sb.AppendByte(((hi >> shift) & (0xFF as U64)) as U8)
 		i += 1
 	}
 	var j = 0
 	for j < 8 {
 		let shift = ((7 - j) * 8) as U64
-		sb.AppendByte((lo >> shift & 0xFF as U64) as U8)
+		sb.AppendByte(((lo >> shift) & (0xFF as U64)) as U8)
 		j += 1
 	}
 	encoding.Base64Encode(sb.Build().Bytes())
@@ -164,7 +168,7 @@ pub fun GenerateClientKey(var rng: rand.Rng) -> String {
 /// from the OS CSPRNG (`std.rand.RandomBytes`).
 ///
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
-@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
 pub fun GenerateClientKeySecure() -> String ! WsError {
 	let raw = match rand.RandomBytes(16) {
 		.Ok(v) => v
@@ -174,6 +178,47 @@ pub fun GenerateClientKeySecure() -> String ! WsError {
 		return .Err(WsError.New(.Io, "ws: CSPRNG returned insufficient bytes for Sec-WebSocket-Key"))
 	}
 	.Ok(encoding.Base64Encode(raw.AsSlice()))
+}
+
+/// Default HTTP header name used to carry proxy 0-RTT early-data payloads.
+pub const DEFAULT_EARLY_DATA_HEADER: String = "Sec-WebSocket-Protocol"
+
+/// Encodes raw proxy 0-RTT early-data bytes using unpadded URL-safe Base64 (RFC 4648).
+pub fun EncodeEarlyData(data: Slice[U8]) -> String {
+	encoding.Base64UrlEncode(data)
+}
+
+/// Decodes an unpadded URL-safe Base64 proxy 0-RTT early-data header value into raw bytes.
+pub fun DecodeEarlyData(headerVal: String) -> List[U8] ! WsError {
+	match encoding.Base64UrlDecode(headerVal.Trim()) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(WsError.New(.InvalidInput, "ws: invalid base64url early-data header: " + e.ToString()))
+	}
+}
+
+fun ContainsCrLfOrNul(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\r' || b == b'\n' || b == 0 as U8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ValidateExtraHeaders(extraHeaders: Map[String, String]) -> Unit ! WsError {
+	for k in extraHeaders.Keys() {
+		if ContainsCrLfOrNul(k) {
+			return .Err(WsError.New(.InvalidInput, "ws: header name must not contain CR, LF, or NUL"))
+		}
+		let v = extraHeaders.GetOr(k, "")
+		if ContainsCrLfOrNul(v) {
+			return .Err(WsError.New(.InvalidInput, "ws: header value must not contain CR, LF, or NUL"))
+		}
+	}
+	.Ok(.())
 }
 
 fun StripCrLf(s: String) -> String {
@@ -190,11 +235,27 @@ fun StripCrLf(s: String) -> String {
 }
 
 fun IsReservedWsHeader(lowerName: String) -> Bool {
-	lowerName == "host" || lowerName == "upgrade" || lowerName == "connection" || lowerName == "sec-websocket-key" || lowerName == "sec-websocket-version" || lowerName == "sec-websocket-protocol"
+	lowerName == "host" || lowerName == "upgrade" || lowerName == "connection" ||
+		lowerName == "sec-websocket-key" || lowerName == "sec-websocket-version" ||
+		lowerName == "sec-websocket-protocol"
 }
 
-/// Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
-pub fun BuildClientHandshake(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String, String]) -> String {
+fun IsReservedWsResponseHeader(lowerName: String) -> Bool {
+	IsReservedWsHeader(lowerName) || lowerName == "sec-websocket-accept"
+}
+
+/// Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request with optional
+/// proxy 0-RTT early-data carried in `earlyDataHeader` (defaults to `Sec-WebSocket-Protocol`
+/// when `earlyData` is non-empty).
+pub fun BuildClientHandshakeWithEarlyData(
+	host: String,
+	path: String,
+	key: String,
+	subprotocol: String,
+	extraHeaders: Map[String, String],
+	earlyDataHeader: String,
+	earlyData: Slice[U8]
+) -> String {
 	let cleanHost = StripCrLf(host.Trim())
 	let rawPath = StripCrLf(path.Trim())
 	let reqPath = if rawPath == "" {
@@ -206,6 +267,24 @@ pub fun BuildClientHandshake(host: String, path: String, key: String, subprotoco
 	}
 	let cleanKey = StripCrLf(key.Trim())
 	let cleanProto = StripCrLf(subprotocol.Trim())
+	let rawEdHeader = StripCrLf(earlyDataHeader.Trim())
+	let hasEarlyData = earlyData.Len() > 0
+	let targetEdHeader = if hasEarlyData {
+		if rawEdHeader == "" {
+			DEFAULT_EARLY_DATA_HEADER
+		} else {
+			rawEdHeader
+		}
+	} else {
+		""
+	}
+	let targetEdLower = targetEdHeader.ToAsciiLower()
+	let edInSubprotocol = hasEarlyData && targetEdLower == "sec-websocket-protocol"
+	let edEncoded = if hasEarlyData {
+		EncodeEarlyData(earlyData)
+	} else {
+		""
+	}
 
 	let sb = StringBuilder.New()
 	sb.Append("GET ")
@@ -215,9 +294,23 @@ pub fun BuildClientHandshake(host: String, path: String, key: String, subprotoco
 	sb.Append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
 	sb.Append(cleanKey)
 	sb.Append("\r\nSec-WebSocket-Version: 13\r\n")
-	if cleanProto != "" {
+	if cleanProto != "" || edInSubprotocol {
 		sb.Append("Sec-WebSocket-Protocol: ")
-		sb.Append(cleanProto)
+		if cleanProto != "" && edInSubprotocol {
+			sb.Append(cleanProto)
+			sb.Append(", ")
+			sb.Append(edEncoded)
+		} else if cleanProto != "" {
+			sb.Append(cleanProto)
+		} else {
+			sb.Append(edEncoded)
+		}
+		sb.Append("\r\n")
+	}
+	if hasEarlyData && !edInSubprotocol {
+		sb.Append(targetEdHeader)
+		sb.Append(": ")
+		sb.Append(edEncoded)
 		sb.Append("\r\n")
 	}
 	var keys = extraHeaders.Keys()
@@ -226,7 +319,9 @@ pub fun BuildClientHandshake(host: String, path: String, key: String, subprotoco
 	for i < keys.Len() {
 		let rawK = keys[i]
 		let cleanK = StripCrLf(rawK.Trim())
-		if cleanK != "" && !IsReservedWsHeader(cleanK.ToAsciiLower()) {
+		let lowerK = cleanK.ToAsciiLower()
+		if cleanK != "" && !IsReservedWsHeader(lowerK) &&
+				!(hasEarlyData && !edInSubprotocol && lowerK == targetEdLower) {
 			let val = StripCrLf(extraHeaders.GetOr(rawK, "").Trim())
 			sb.Append(cleanK)
 			sb.Append(": ")
@@ -239,11 +334,25 @@ pub fun BuildClientHandshake(host: String, path: String, key: String, subprotoco
 	sb.Build()
 }
 
+/// Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
+pub fun BuildClientHandshake(
+	host: String,
+	path: String,
+	key: String,
+	subprotocol: String,
+	extraHeaders: Map[String, String]
+) -> String {
+	let emptyEd: List[U8] = []
+	BuildClientHandshakeWithEarlyData(host, path, key, subprotocol, extraHeaders, "", emptyEd.AsSlice())
+}
+
 fun HeaderHasTokenCI(headerVal: String, expectedLowerToken: String) -> Bool {
 	let parts = headerVal.Split(",")
 	var i = 0
 	for i < parts.Len() {
-		if parts[i].Trim().ToAsciiLower() == expectedLowerToken { return true }
+		if parts[i].Trim().ToAsciiLower() == expectedLowerToken {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -331,10 +440,50 @@ fun GetReqHeaderCI(req: http.Request, lowerName: String) -> String {
 	found
 }
 
-/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
-/// (optionally including `Sec-WebSocket-Protocol` when `subprotocol != ""`).
+/// Extracts and base64url-decodes proxy 0-RTT early-data from `headerName` on an incoming HTTP upgrade request.
+/// When `headerName` is `""`, returns an empty list.
+/// When `headerName` is `Sec-WebSocket-Protocol` (case-insensitive) and contains comma-separated tokens,
+/// decodes the last token that does not match `subprotocol`.
 @When(BuildTarget.HAS_NET)
-pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> String ! WsError {
+pub fun ExtractEarlyData(req: http.Request, headerName: String, subprotocol: String) -> List[U8] ! WsError {
+	let target = headerName.Trim().ToAsciiLower()
+	if target == "" {
+		return .Ok([])
+	}
+	let rawVal = GetReqHeaderCI(req, target).Trim()
+	if rawVal == "" {
+		return .Ok([])
+	}
+	if target == "sec-websocket-protocol" && rawVal.Contains(",") {
+		let parts = rawVal.Split(",")
+		let skipProto = subprotocol.Trim()
+		var candidate = ""
+		var i = parts.Len() - 1
+		for i >= 0 {
+			let p = parts[i].Trim()
+			if p != "" && p != skipProto {
+				candidate = p
+				break
+			}
+			i -= 1
+		}
+		if candidate == "" {
+			return .Ok([])
+		}
+		return DecodeEarlyData(candidate)
+	}
+	DecodeEarlyData(rawVal)
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
+/// with optional `subprotocol` and custom `extraHeaders` (reserved WS headers skipped; CRLF/NUL rejected).
+@When(BuildTarget.HAS_NET)
+pub fun UpgradeRequestWithHeaders(
+	req: http.Request,
+	subprotocol: String,
+	extraHeaders: Map[String, String]
+) -> String ! WsError {
+	try ValidateExtraHeaders(extraHeaders)
 	if req.method != "GET" {
 		return .Err(WsError.New(.Protocol, "ws: WebSocket upgrade requires HTTP GET method"))
 	}
@@ -366,8 +515,31 @@ pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> St
 		sb.Append(cleanProto)
 		sb.Append("\r\n")
 	}
+	var keys = extraHeaders.Keys()
+	keys.Sort()
+	var i = 0
+	for i < keys.Len() {
+		let rawK = keys[i]
+		let cleanK = StripCrLf(rawK.Trim())
+		if cleanK != "" && !IsReservedWsResponseHeader(cleanK.ToAsciiLower()) {
+			let val = StripCrLf(extraHeaders.GetOr(rawK, "").Trim())
+			sb.Append(cleanK)
+			sb.Append(": ")
+			sb.Append(val)
+			sb.Append("\r\n")
+		}
+		i += 1
+	}
 	sb.Append("\r\n")
 	.Ok(sb.Build())
+}
+
+/// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
+/// (optionally including `Sec-WebSocket-Protocol` when `subprotocol != ""`).
+@When(BuildTarget.HAS_NET)
+pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> String ! WsError {
+	let empty: Map[String, String] = [:]
+	UpgradeRequestWithHeaders(req, subprotocol, empty)
 }
 
 /// Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
@@ -424,8 +596,16 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! WsError {
 	if authority.Len() == 0 {
 		return .Err(WsError.New(.InvalidInput, "ws: empty host in WebSocket URL"))
 	}
-	let rawTail = if splitIdx < rest.Len() { rest.Slice(splitIdx, rest.Len()) } else { "/" }
-	let reqPath = if rawTail.StartsWith("/") { rawTail } else { "/" + rawTail }
+	let rawTail = if splitIdx < rest.Len() {
+		rest.Slice(splitIdx, rest.Len())
+	} else {
+		"/"
+	}
+	let reqPath = if rawTail.StartsWith("/") {
+		rawTail
+	} else {
+		"/" + rawTail
+	}
 
 	var host = ""
 	var port: I64 = defaultPort
@@ -470,8 +650,16 @@ pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! WsError {
 		return .Err(WsError.New(.InvalidInput, "ws: port out of range (1..65535)"))
 	}
 
-	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 { "[" + host + "]" } else { host }
-	let hostHeader = if explicitPort && port != defaultPort { fmtHost + ":" + port.ToString() } else { fmtHost }
+	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 {
+		"[" + host + "]"
+	} else {
+		host
+	}
+	let hostHeader = if explicitPort && port != defaultPort {
+		fmtHost + ":" + port.ToString()
+	} else {
+		fmtHost
+	}
 	.Ok(WsUrl{
 		scheme: scheme
 		host: host

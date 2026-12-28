@@ -7,7 +7,11 @@ import std.rand
 
 @NoGC
 fun MaskKeyU8x16(maskKey: Array[U8, 4]) -> simd.U8x16 {
-	let ka: Array[U8, 16] = [maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3]]
+	let ka: Array[U8, 16] = [
+		maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1], maskKey[2],
+		maskKey[3], maskKey[0], maskKey[1], maskKey[2], maskKey[3], maskKey[0], maskKey[1],
+		maskKey[2], maskKey[3]
+	]
 	simd.U8x16{ lanes: ka }
 }
 
@@ -28,7 +32,9 @@ fun HasSimd128() -> Bool {
 /// Scalar reference implementation appending `src` XOR-masked with `maskKey` into `dst`.
 pub fun MaskSliceIntoScalar(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 	let n = src.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	dst.Reserve(n)
 	var i: I64 = 0
 	for i < n {
@@ -44,7 +50,9 @@ pub fun MaskSliceIntoScalar(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]
 /// on strictly bounds-checked non-empty spans (`n >= 16` after `dst.Reserve(n)`).
 pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 	let n = src.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	if n >= 32 && HasSimd256() {
 		let oldLen = dst.Len()
 		let k32 = MaskKeyU8x32(maskKey)
@@ -107,10 +115,14 @@ pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
 	let n = src.Len()
 	let s = if start < 0 { 0 } else { start }
-	if count <= 0 || s >= n { return }
+	if count <= 0 || s >= n {
+		return
+	}
 	let avail = n - s
 	let actual = if count < avail { count } else { avail }
-	if actual <= 0 { return }
+	if actual <= 0 {
+		return
+	}
 	MaskSliceInto(dst, src[s..s + actual], maskKey)
 }
 
@@ -119,10 +131,14 @@ pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: 
 pub fun MaskInPlace(buf: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
 	let n = buf.Len()
 	let s = if start < 0 { 0 } else { start }
-	if count <= 0 || s >= n { return }
+	if count <= 0 || s >= n {
+		return
+	}
 	let avail = n - s
 	let actual = if count < avail { count } else { avail }
-	if actual <= 0 { return }
+	if actual <= 0 {
+		return
+	}
 	if actual >= 32 && HasSimd256() {
 		let k32 = MaskKeyU8x32(maskKey)
 		let k16 = k32.lo
@@ -189,7 +205,9 @@ pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) 
 	if actual > avail {
 		actual = avail
 	}
-	if actual <= 0 { return List[U8].New() }
+	if actual <= 0 {
+		return List[U8].New()
+	}
 	let out: List[U8] = List[U8].WithCapacity(actual)
 	MaskSliceInto(out, src[s..s + actual], maskKey)
 	out
@@ -204,7 +222,8 @@ pub fun ApplyMask(payload: List[U8], maskKey: Array[U8, 4]) -> List[U8] {
 ///
 /// Draws 4 fresh bytes directly from `std.rand.RandomBytes` for each key.
 /// Returns `.Err` when cryptographic entropy is unavailable; never falls back to a predictable PRNG.
-@When(BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+@When(BuildTarget.HAS_THREADS &&
+	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)))
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 	let raw = match rand.RandomBytes(4) {
 		.Ok(v) => v
@@ -222,7 +241,8 @@ pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 }
 
 /// Single-threaded variant of `GenerateMaskKeySecure`: draws 4 bytes directly from the OS CSPRNG.
-@When(!BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+@When(!BuildTarget.HAS_THREADS &&
+	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)))
 pub fun GenerateMaskKeySecure() -> Array[U8, 4] ! WsError {
 	let raw = match rand.RandomBytes(4) {
 		.Ok(v) => v

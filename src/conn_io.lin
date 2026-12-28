@@ -69,7 +69,15 @@ def Conn {
 		}
 	}
 
-	fun SendSliceInternal(var self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! WsError {
+	fun SendSliceInternal(
+		var self,
+		fin: Bool,
+		opcode: Opcode,
+		masked: Bool,
+		explicitMaskKey: Array[U8, 4],
+		useConnMask: Bool,
+		payload: Slice[U8]
+	) -> Unit ! WsError {
 		if self.IsClosed() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
@@ -116,7 +124,12 @@ def Conn {
 		}
 	}
 
-	fun WritePreEncodedBatchIntoLocked(var self, frames: Slice[List[U8]], buf: List[U8], chunkLimit: I64) -> Unit ! io.IoError {
+	fun WritePreEncodedBatchIntoLocked(
+		var self,
+		frames: Slice[List[U8]],
+		buf: List[U8],
+		chunkLimit: I64
+	) -> Unit ! io.IoError {
 		buf.Clear()
 		let count = frames.Len()
 		var i: I64 = 0
@@ -176,6 +189,11 @@ def Conn {
 		self.path
 	}
 
+	/// Returns the proxy 0-RTT early-data bytes extracted during the server opening handshake (empty if none).
+	pub fun EarlyData(self) -> List[U8] {
+		self.earlyData
+	}
+
 	/// Returns `true` if the connection has been closed.
 	pub fun IsClosed(self) -> Bool {
 		match self.writeState {
@@ -206,6 +224,7 @@ def Conn {
 			.Some(.Plain(s)) => s
 			.Some(.Tls(_)) => return .Err(WsError.New(.InvalidInput, "ws: SplitPlain is not supported for TLS connections"))
 			.Some(.Hijacked(_)) => return .Err(WsError.New(.InvalidInput, "ws: SplitPlain is not supported for hijacked HTTP connections"))
+			.Some(.Custom(_)) => return .Err(WsError.New(.InvalidInput, "ws: SplitPlain is not supported for custom transports"))
 			.None => {
 				match self.stream {
 					.Some(s) => s
@@ -266,29 +285,68 @@ def Conn {
 	/// Returns a copy of this connection configured with `chunkBytes` socket receive size.
 	pub fun WithRecvChunkBytes(self, chunkBytes: I64) -> Conn {
 		var copy = self
-		copy.recvChunkBytes = if chunkBytes > 0 { chunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
+		copy.recvChunkBytes = if chunkBytes > 0 {
+			chunkBytes
+		} else {
+			DEFAULT_RECV_CHUNK_BYTES
+		}
 		copy
 	}
 
 	fun CompactReadBuf(var self) {
 		let pos = self.readPos
-		if pos <= 0 { return }
+		if pos <= 0 {
+			return
+		}
 		let total = self.readBuf.Len()
 		if pos >= total {
 			self.readBuf.Clear()
 			self.readPos = 0
+			if self.readBuf.Cap() > WRITE_BUF_SHRINK_CAP {
+				self.readBuf = []
+			}
+			if self.readScratch.Cap() > WRITE_BUF_SHRINK_CAP {
+				self.readScratch = []
+			}
 			return
 		}
-		// Head-offset buffer: reclaim the consumed prefix only after enough bytes have been
-		// consumed (or the prefix dominates) using a safe slice copy. Each byte is copied
-		// amortized O(1) across the stream.
+		// Head-offset buffer with reusable scratch swap: reclaim the consumed prefix
+		// without allocating once `readBuf` and `readScratch` reach steady-state capacity.
 		if pos >= WS_COMPACT_THRESHOLD_BYTES || pos * 2 >= total {
 			let remaining = total - pos
-			let next: List[U8] = List[U8].WithCapacity(remaining)
-			next.AppendSlice(self.readBuf[pos..total])
-			self.readBuf = next
+			self.readScratch.Clear()
+			self.readScratch.Reserve(remaining)
+			self.readScratch.AppendSlice(self.readBuf[pos..total])
+			let old = self.readBuf
+			self.readBuf = self.readScratch
+			self.readScratch = old
+			self.readScratch.Clear()
 			self.readPos = 0
 		}
+	}
+
+	fun ReadMoreIntoBuf(var self) -> Unit ! WsError {
+		self.CompactReadBuf()
+		let chunkSize = if self.recvChunkBytes > 0 {
+			self.recvChunkBytes
+		} else {
+			DEFAULT_RECV_CHUNK_BYTES
+		}
+		let n = match self.ReadTransport(self.readBuf, chunkSize) {
+			.Ok(c) => c
+			.Err(e) => {
+				if e.kind == .TimedOut {
+					return .Err(WsError.New(.Timeout, ERR_READ_TIMEOUT))
+				}
+				self.Shutdown()
+				return .Err(WsError.New(.Io, e.ToString()))
+			}
+		}
+		if n == 0 {
+			self.Shutdown()
+			return .Err(WsError.New(.Closed, "ws: unexpected EOF on WebSocket stream"))
+		}
+		.Ok(.())
 	}
 
 	/// Encodes and writes a raw `Frame` over the underlying transport without a `String` copy.
@@ -308,7 +366,9 @@ def Conn {
 		if self.IsClosed() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
-		if rawFrame.Len() == 0 { return .Ok(.()) }
+		if rawFrame.Len() == 0 {
+			return .Ok(.())
+		}
 		try ValidateRawServerFrame(rawFrame)
 		LockWrite(self.writeSem)
 		let writeRes = self.WriteTransportSliceLocked(rawFrame)
@@ -330,7 +390,9 @@ def Conn {
 		if self.IsClosed() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
-		if rawFrame.Len() == 0 { return .Ok(.()) }
+		if rawFrame.Len() == 0 {
+			return .Ok(.())
+		}
 		try ValidateRawServerFrame(rawFrame.AsSlice())
 		LockWrite(self.writeSem)
 		let writeRes = self.WriteTransportListLocked(rawFrame)
@@ -353,7 +415,9 @@ def Conn {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
 		let count = frames.Len()
-		if count == 0 { return .Ok(.()) }
+		if count == 0 {
+			return .Ok(.())
+		}
 		var fi: I64 = 0
 		for fi < count {
 			let f = frames[fi]
@@ -381,10 +445,14 @@ def Conn {
 	fun SendCloseOnce(var self, payload: List[U8]) -> Unit ! WsError {
 		match self.writeState {
 			.Some(st) => {
-				if st.closed.Load() || st.closeSent.Swap(true) { return .Ok(.()) }
+				if st.closed.Load() || st.closeSent.Swap(true) {
+					return .Ok(.())
+				}
 			}
 			.None => {
-				if self.closed || self.closeSent { return .Ok(.()) }
+				if self.closed || self.closeSent {
+					return .Ok(.())
+				}
 				self.closeSent = true
 			}
 		}
@@ -531,20 +599,204 @@ def Conn {
 					}
 				}
 				.None => {
+					try self.ReadMoreIntoBuf()
+				}
+			}
+		}
+		.Err(WsError.New(.Closed, "ws: connection closed"))
+	}
+
+	/// Reads the next single raw RFC 6455 frame, clearing `dst` and writing the unmasked payload
+	/// directly into `dst` (zero per-frame heap allocation when `dst` has capacity).
+	/// Returns raw `FrameMeta` without auto-responding to control frames or reassembling fragments.
+	pub fun ReadFrameInto(var self, dst: List[U8]) -> FrameMeta ! WsError {
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
+		dst.Clear()
+		for {
+			let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.FailProtocol(e)
+					return .Err(e)
+				}
+			}
+			match decoded {
+				.Some(pair) => {
+					self.readPos = pair.1
 					self.CompactReadBuf()
-					let chunkSize = if self.recvChunkBytes > 0 { self.recvChunkBytes } else { DEFAULT_RECV_CHUNK_BYTES }
-					let n = match self.ReadTransport(self.readBuf, chunkSize) {
-						.Ok(c) => c
-						.Err(e) => {
-							if e.kind == .TimedOut { return .Err(WsError.New(.Timeout, ERR_READ_TIMEOUT)) }
-							self.Shutdown()
-							return .Err(WsError.New(.Io, e.ToString()))
+					return .Ok(pair.0)
+				}
+				.None => {
+					try self.ReadMoreIntoBuf()
+				}
+			}
+		}
+		.Err(WsError.New(.Closed, "ws: connection closed"))
+	}
+
+	/// Reads the next complete reassembled `Text` or `Binary` message directly into `dst`,
+	/// reusing `dst`, `readBuf`/`readScratch`, and `frameScratch` to eliminate per-frame allocations.
+	/// - `dst` is cleared before receiving the message payload.
+	/// - Automatically replies with `Pong` on `Ping` and echoes `Close` (returning `.Ok(.None)`).
+	/// - Validates RFC 3629 UTF-8 on completed `Text` messages.
+	pub fun ReadMessageInto(var self, dst: List[U8]) -> ?Opcode ! WsError {
+		if self.IsClosed() {
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
+		dst.Clear()
+		var inProgress = false
+		var msgOpcode = Opcode.Continuation
+		for {
+			let hdrOpt = match DecodeFrameHeader(self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.FailProtocol(e)
+					return .Err(e)
+				}
+			}
+			match hdrOpt {
+				.Some(hdr) => {
+					if self.readBuf.Len() - self.readPos < hdr.totalLen {
+						try self.ReadMoreIntoBuf()
+						continue
+					}
+					if hdr.opcode.IsControl() {
+						self.frameScratch.Clear()
+						let decoded = match DecodeFrameInto(
+							self.frameScratch,
+							self.readBuf.AsSlice(),
+							self.readPos,
+							!self.isClient,
+							self.maxFrameBytes
+						) {
+							.Ok(.Some(pair)) => pair
+							.Ok(.None) => {
+								try self.ReadMoreIntoBuf()
+								continue
+							}
+							.Err(e) => {
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+						}
+						self.readPos = decoded.1
+						self.CompactReadBuf()
+						match hdr.opcode {
+							.Ping => {
+								if !self.IsCloseSent() {
+									match self.SendSliceInternal(
+										true,
+										.Pong,
+										self.isClient,
+										Array[U8, 4].Zero(),
+										true,
+										self.frameScratch.AsSlice()
+									) {
+										.Ok(_) => {}
+										.Err(e) => {
+											self.Shutdown()
+											return .Err(e)
+										}
+									}
+								}
+							}
+							.Pong => {}
+							.Close => {
+								let code = if self.frameScratch.Len() >= 2 {
+									((self.frameScratch[0] as I64) << 8) | (self.frameScratch[1] as I64)
+								} else {
+									CloseCode.NO_STATUS_RCVD
+								}
+								if !self.IsCloseSent() {
+									let replyPayload = BuildCloseReplyPayload(code)
+									_ = self.SendCloseOnce(replyPayload)
+								}
+								self.Shutdown()
+								return .Ok(.None)
+							}
+							_ => {
+								let e = WsError.New(.Protocol, "ws: unexpected control opcode")
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+						}
+					} else if hdr.opcode.IsData() {
+						if inProgress {
+							let e = WsError.New(
+								.Protocol,
+								"ws: unexpected new data frame while fragmented message is incomplete"
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
+							.Ok(.Some(pair)) => pair
+							.Ok(.None) => {
+								try self.ReadMoreIntoBuf()
+								continue
+							}
+							.Err(e) => {
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+						}
+						self.readPos = decoded.1
+						self.CompactReadBuf()
+						if hdr.fin {
+							if hdr.opcode == .Text && !IsValidUtf8Slice(dst.AsSlice()) {
+								let e = WsError.New(.Protocol, "ws: invalid UTF-8 in Text message")
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+							return .Ok(.Some(hdr.opcode))
+						}
+						inProgress = true
+						msgOpcode = hdr.opcode
+					} else {
+						// Opcode.Continuation
+						if !inProgress {
+							let e = WsError.New(
+								.Protocol,
+								"ws: unexpected Continuation frame without active fragmented message"
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+						if self.maxFrameBytes >= 0 && dst.Len() + hdr.payloadLen > self.maxFrameBytes {
+							let e = WsError.New(
+								.LimitExceeded,
+								"ws: reassembled fragmented message exceeds maxMessageBytes limit"
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
+							.Ok(.Some(pair)) => pair
+							.Ok(.None) => {
+								try self.ReadMoreIntoBuf()
+								continue
+							}
+							.Err(e) => {
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+						}
+						self.readPos = decoded.1
+						self.CompactReadBuf()
+						if hdr.fin {
+							if msgOpcode == .Text && !IsValidUtf8Slice(dst.AsSlice()) {
+								let e = WsError.New(.Protocol, "ws: invalid UTF-8 in reassembled Text message")
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+							return .Ok(.Some(msgOpcode))
 						}
 					}
-					if n == 0 {
-						self.Shutdown()
-						return .Err(WsError.New(.Closed, "ws: unexpected EOF on WebSocket stream"))
-					}
+				}
+				.None => {
+					try self.ReadMoreIntoBuf()
 				}
 			}
 		}

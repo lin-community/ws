@@ -76,7 +76,7 @@ fun ValidateRawServerFrame(rawFrame: Slice[U8]) -> Unit ! WsError {
 	if rawFrame.Len() < 2 {
 		return .Err(WsError.New(.Protocol, "ws: pre-encoded frame is truncated (must be at least 2 bytes)"))
 	}
-	if rawFrame[1] & 0x80 as U8 != 0 as U8 {
+	if (rawFrame[1] & (0x80 as U8)) != 0 as U8 {
 		return .Err(WsError.New(.Protocol, "ws: pre-encoded server frame must not be masked"))
 	}
 	.Ok(.())
@@ -120,7 +120,7 @@ fun UnlockWrite(sem: ConnWriteLock) {
 	_ = sem
 }
 
-/// A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
+/// A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain`, `Tls`, `Hijacked`, or `Custom`).
 @When(BuildTarget.HAS_NET)
 pub struct Conn {
 	stream: ?net.TcpStream = .None
@@ -140,6 +140,12 @@ pub struct Conn {
 	/// Optional heap-boxed write buffer, atomic close flags, and CSPRNG masking-key pool protected by `writeSem`.
 	/// Legacy struct literals leave this `.None` and fall back to per-call scratch buffers.
 	writeState: ?^ConnWriteState = .None
+	/// Optional proxy 0-RTT early-data payload extracted from the HTTP Upgrade request (server side).
+	earlyData: List[U8] = []
+	/// Reusable compaction scratch buffer swapped with `readBuf` to avoid per-compaction allocations.
+	readScratch: List[U8] = []
+	/// Reusable frame scratch buffer for control/internal reads on the zero-alloc relay path.
+	frameScratch: List[U8] = []
 }
 
 /// Independent write handle for a Plain TCP `Conn`, returned by `Conn.SplitPlain()`.
@@ -165,7 +171,15 @@ def ConnWriter {
 		t.WriteAll(data)
 	}
 
-	fun SendSlicePlain(self, fin: Bool, opcode: Opcode, masked: Bool, explicitMaskKey: Array[U8, 4], useConnMask: Bool, payload: Slice[U8]) -> Unit ! WsError {
+	fun SendSlicePlain(
+		self,
+		fin: Bool,
+		opcode: Opcode,
+		masked: Bool,
+		explicitMaskKey: Array[U8, 4],
+		useConnMask: Bool,
+		payload: Slice[U8]
+	) -> Unit ! WsError {
 		if self.writeState.closed.Load() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
@@ -220,7 +234,9 @@ def ConnWriter {
 		if self.writeState.closed.Load() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
-		if rawFrame.Len() == 0 { return .Ok(.()) }
+		if rawFrame.Len() == 0 {
+			return .Ok(.())
+		}
 		try ValidateRawServerFrame(rawFrame)
 		LockWrite(self.writeSem)
 		let writeRes = self.WritePlainSliceLocked(rawFrame)

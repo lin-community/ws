@@ -37,9 +37,15 @@ def CloseCode {
 
 	/// Returns `true` if `code` is permitted to appear on the wire in a Close control frame per RFC 6455 §7.4.
 	pub fun IsValidWireCode(code: I64) -> Bool {
-		if code < 1000 || code >= 5000 { return false }
-		if code == 1004 || code == 1005 || code == 1006 { return false }
-		if code >= 1015 && code < 3000 { return false }
+		if code < 1000 || code >= 5000 {
+			return false
+		}
+		if code == 1004 || code == 1005 || code == 1006 {
+			return false
+		}
+		if code >= 1015 && code < 3000 {
+			return false
+		}
 		true
 	}
 }
@@ -112,7 +118,9 @@ const HANDSHAKE_CHUNK_BYTES: I64 = 4096
 /// Converts a `String` into a fresh `List[U8]` byte buffer.
 pub fun StringToBytes(s: String) -> List[U8] {
 	let n = s.Len()
-	if n == 0 { return List[U8].New() }
+	if n == 0 {
+		return List[U8].New()
+	}
 	let out: List[U8] = List[U8].WithCapacity(n)
 	out.AppendSlice(s.Bytes())
 	out
@@ -121,7 +129,9 @@ pub fun StringToBytes(s: String) -> List[U8] {
 /// Appends raw bytes of `s` to `dst`.
 pub fun AppendStringBytes(dst: List[U8], s: String) {
 	let n = s.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	dst.Reserve(n)
 	dst.AppendSlice(s.Bytes())
 }
@@ -134,20 +144,26 @@ pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
 		s = n
 	}
 	let limit = if end > n { n } else { end }
-	if limit <= s { return "" }
+	if limit <= s {
+		return ""
+	}
 	String.FromBytes(bytes[s..limit])
 }
 
 /// Converts a `List[U8]` byte buffer into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
 	let n = bytes.Len()
-	if n == 0 { return "" }
+	if n == 0 {
+		return ""
+	}
 	String.FromBytes(bytes[0..n])
 }
 
 fun CloneBytes(src: List[U8]) -> List[U8] {
 	let n = src.Len()
-	if n == 0 { return List[U8].New() }
+	if n == 0 {
+		return List[U8].New()
+	}
 	let out: List[U8] = List[U8].WithCapacity(n)
 	out.AppendSlice(src[0..n])
 	out
@@ -160,7 +176,9 @@ fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
 		s = n
 	}
 	let limit = if end > n { n } else { end }
-	if limit <= s { return List[U8].New() }
+	if limit <= s {
+		return List[U8].New()
+	}
 	let out: List[U8] = List[U8].WithCapacity(limit - s)
 	out.AppendSlice(src[s..limit])
 	out
@@ -168,7 +186,9 @@ fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
 
 fun AppendBytes(dst: List[U8], src: List[U8]) {
 	let n = src.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	dst.Reserve(n)
 	dst.AppendSlice(src[0..n])
 }
@@ -182,34 +202,56 @@ fun IsValidUtf8Slice(bytes: Slice[U8]) -> Bool {
 		if b0 < 0x80 as U8 {
 			i += 1
 		} else if b0 >= 0xC2 as U8 && b0 <= 0xDF as U8 {
-			if i + 1 >= n { return false }
+			if i + 1 >= n {
+				return false
+			}
 			let b1 = bytes[i + 1]
-			if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+			if b1 < 0x80 as U8 || b1 > 0xBF as U8 {
+				return false
+			}
 			i += 2
 		} else if b0 >= 0xE0 as U8 && b0 <= 0xEF as U8 {
-			if i + 2 >= n { return false }
+			if i + 2 >= n {
+				return false
+			}
 			let b1 = bytes[i + 1]
 			let b2 = bytes[i + 2]
 			if b0 == 0xE0 as U8 {
-				if b1 < 0xA0 as U8 || b1 > 0xBF as U8 { return false }
+				if b1 < 0xA0 as U8 || b1 > 0xBF as U8 {
+					return false
+				}
 			} else if b0 == 0xED as U8 {
-				if b1 < 0x80 as U8 || b1 > 0x9F as U8 { return false }
+				if b1 < 0x80 as U8 || b1 > 0x9F as U8 {
+					return false
+				}
 			} else {
-				if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+				if b1 < 0x80 as U8 || b1 > 0xBF as U8 {
+					return false
+				}
 			}
-			if b2 < 0x80 as U8 || b2 > 0xBF as U8 { return false }
+			if b2 < 0x80 as U8 || b2 > 0xBF as U8 {
+				return false
+			}
 			i += 3
 		} else if b0 >= 0xF0 as U8 && b0 <= 0xF4 as U8 {
-			if i + 3 >= n { return false }
+			if i + 3 >= n {
+				return false
+			}
 			let b1 = bytes[i + 1]
 			let b2 = bytes[i + 2]
 			let b3 = bytes[i + 3]
 			if b0 == 0xF0 as U8 {
-				if b1 < 0x90 as U8 || b1 > 0xBF as U8 { return false }
+				if b1 < 0x90 as U8 || b1 > 0xBF as U8 {
+					return false
+				}
 			} else if b0 == 0xF4 as U8 {
-				if b1 < 0x80 as U8 || b1 > 0x8F as U8 { return false }
+				if b1 < 0x80 as U8 || b1 > 0x8F as U8 {
+					return false
+				}
 			} else {
-				if b1 < 0x80 as U8 || b1 > 0xBF as U8 { return false }
+				if b1 < 0x80 as U8 || b1 > 0xBF as U8 {
+					return false
+				}
 			}
 			if b2 < 0x80 as U8 || b2 > 0xBF as U8 || b3 < 0x80 as U8 || b3 > 0xBF as U8 {
 				return false

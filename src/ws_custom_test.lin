@@ -1,0 +1,763 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.http
+import std.io
+import std.net
+import std.testing
+import std.time
+
+fun WrapTcpAsCustom(
+	tcp: net.TcpStream,
+	timeoutCalls: ^atomic.I64,
+	lastTimeoutMs: ^atomic.I64,
+	closeCalls: ^atomic.I64
+) -> WsCustomTransport {
+	WsCustomTransport{
+		readInto: (buf, max) => {
+			var s = tcp
+			s.Read(buf, max)
+		}
+		writeAll: (data) => {
+			var s = tcp
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				let n = match s.Write(data[off..total]) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "custom tcp closed during write"))
+				}
+				off += n
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			_ = timeoutCalls.FetchAdd(1)
+			lastTimeoutMs.Store(ms)
+			var s = tcp
+			let d = if ms > 0 {
+				time.Duration.FromMillis(ms)
+			} else {
+				time.Duration.Zero()
+			}
+			s.SetReadTimeout(d)
+		}
+		close: () => {
+			_ = closeCalls.FetchAdd(1)
+			var s = tcp
+			s.Close()
+		}
+	}
+}
+
+fun ListenLoopbackForCustomTest(t: ^testing.Test) -> ?net.TcpListener {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => .Some(l)
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun MakePatternBytes(n: I64, seed: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 37 + seed * 13 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestCustomTransportE2EAndCallbacks(t: ^testing.Test) {
+	var listener = match ListenLoopbackForCustomTest(t) {
+		.Some(l) => l
+		.None => return
+	}
+	let port = listener.Port() as I64
+
+	let srvTimeouts = box atomic.I64.New(0)
+	let srvLastMs = box atomic.I64.New(-1)
+	let srvCloses = box atomic.I64.New(0)
+
+	let cliTimeouts = box atomic.I64.New(0)
+	let cliLastMs = box atomic.I64.New(-1)
+	let cliCloses = box atomic.I64.New(0)
+
+	// Verify Transport.IsCustom predicate
+	let dummy = WsCustomTransport{
+		readInto: (_, _) => .Ok(0)
+		writeAll: (_) => .Ok(.())
+		setReadTimeoutMs: (_) => {}
+		close: () => {}
+	}
+	let tr = Transport.Custom(dummy)
+	t.Assert(tr.IsCustom(), "expected IsCustom() == true")
+	t.Assert(!tr.IsTls(), "expected IsTls() == false for custom transport")
+	t.Assert(!tr.IsHijacked(), "expected IsHijacked() == false for custom transport")
+
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		let customSrv = WrapTcpAsCustom(tcp, srvTimeouts, srvLastMs, srvCloses)
+		var conn = match AcceptCustom(customSrv) {
+			.Ok(c) => c
+			.Err(e) => return "accept custom err: " + e.ToString()
+		}
+		conn.SetReadTimeoutMs(1500)
+		let splitErr = match conn.SplitPlain() {
+			.Err(e) => e.kind == .InvalidInput
+			.Ok(_) => false
+		}
+		if !splitErr {
+			conn.Shutdown()
+			return "split-plain-did-not-fail"
+		}
+		// Echo text
+		match conn.ReadEvent() {
+			.Ok(.Text(msg)) => {
+				if let .Err(e) = conn.SendText("echo:" + msg) {
+					conn.Shutdown()
+					return "send text err: " + e.ToString()
+				}
+			}
+			.Ok(_) => {
+				conn.Shutdown()
+				return "expected text"
+			}
+			.Err(e) => {
+				conn.Shutdown()
+				return "read text err: " + e.ToString()
+			}
+		}
+		// Echo 70KB binary (64-bit length framing)
+		match conn.ReadEvent() {
+			.Ok(.Binary(bin)) => {
+				if let .Err(e) = conn.SendBinary(bin) {
+					conn.Shutdown()
+					return "send bin err: " + e.ToString()
+				}
+			}
+			.Ok(_) => {
+				conn.Shutdown()
+				return "expected binary"
+			}
+			.Err(e) => {
+				conn.Shutdown()
+				return "read bin err: " + e.ToString()
+			}
+		}
+		// Expect close
+		let closedOk = match conn.ReadEvent() {
+			.Ok(.Close(code, _)) => code == CloseCode.NORMAL_CLOSURE
+			_ => false
+		}
+		if !closedOk {
+			return "expected normal close"
+		}
+		"ok"
+	}
+
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	let customCli = WrapTcpAsCustom(cliTcp, cliTimeouts, cliLastMs, cliCloses)
+	var client = match ConnectCustom(customCli, "ws://127.0.0.1:" + port.ToString() + "/custom", ConnectOptions{ readTimeoutMs: 2500 }) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectCustom failed: " + e.ToString())
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	t.Assert(cliTimeouts.Load() >= 1, "expected client setReadTimeoutMs callback")
+	t.Equal(cliLastMs.Load(), 2500)
+
+	if let .Err(e) = client.SendText("hello-custom") {
+		t.Fail("client SendText failed: " + e.ToString())
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(msg)) => t.Equal(msg, "echo:hello-custom")
+		.Ok(_) => t.Fail("expected text echo")
+		.Err(e) => t.Fail("client ReadEvent text failed: " + e.ToString())
+	}
+
+	let big = MakePatternBytes(70000, 3)
+	if let .Err(e) = client.SendBinary(big) {
+		t.Fail("client SendBinary failed: " + e.ToString())
+	}
+	match client.ReadEvent() {
+		.Ok(.Binary(got)) => {
+			t.Equal(got.Len(), big.Len())
+			t.Equal(got[0], big[0])
+			t.Equal(got[35000], big[35000])
+			t.Equal(got[69999], big[69999])
+		}
+		.Ok(_) => t.Fail("expected binary echo")
+		.Err(e) => t.Fail("client ReadEvent binary failed: " + e.ToString())
+	}
+
+	if let .Err(e) = client.Close(CloseCode.NORMAL_CLOSURE, "done") {
+		t.Fail("client Close failed: " + e.ToString())
+	}
+	t.Equal(serverTask.Join(), "ok")
+	t.Assert(srvTimeouts.Load() >= 1, "expected server setReadTimeoutMs callback")
+	t.Equal(srvLastMs.Load(), 1500)
+	t.Equal(srvCloses.Load(), 1)
+	t.Equal(cliCloses.Load(), 1)
+	listener.Close()
+}
+
+@Test
+fun TestCustomUpgradeHeadersAndEarlyDataE2E(t: ^testing.Test) {
+	// 1. Subprotocol header carrying raw binary 0-RTT early-data over WsCustomTransport
+	var listener = match ListenLoopbackForCustomTest(t) {
+		.Some(l) => l
+		.None => return
+	}
+	let port = listener.Port() as I64
+	let edBytes: List[U8] = [0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8, b'E', b'D']
+
+	let dummy1 = box atomic.I64.New(0)
+	let dummy2 = box atomic.I64.New(0)
+	let dummy3 = box atomic.I64.New(0)
+	let dummy4 = box atomic.I64.New(0)
+	let dummy5 = box atomic.I64.New(0)
+	let dummy6 = box atomic.I64.New(0)
+
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		let respHeaders: Map[String, String] = [:]
+		respHeaders.Set("X-Server-Ext", "ws-051")
+		respHeaders.Set("X-Proxy-Tier", "edge")
+		respHeaders.Set("Upgrade", "ignored-reserved")
+		let opts = AcceptOptions{ headers: respHeaders; earlyDataHeader: "Sec-WebSocket-Protocol" }
+		var conn = match AcceptCustomWithOptions(WrapTcpAsCustom(tcp, dummy1, dummy2, dummy3), opts) {
+			.Ok(c) => c
+			.Err(e) => return "accept ed err: " + e.ToString()
+		}
+		let gotEd = conn.EarlyData()
+		if gotEd.Len() != edBytes.Len() {
+			conn.Shutdown()
+			return "ed len mismatch: " + gotEd.Len().ToString()
+		}
+		var i = 0
+		for i < edBytes.Len() {
+			if gotEd[i] != edBytes[i] {
+				conn.Shutdown()
+				return "ed byte mismatch at " + i.ToString()
+			}
+			i += 1
+		}
+		if conn.Headers().GetOr("X-Client-Token", "") != "tok-999" {
+			conn.Shutdown()
+			return "missing client custom header"
+		}
+		if let .Err(e) = conn.SendBinary(gotEd) {
+			conn.Shutdown()
+			return "send ed err: " + e.ToString()
+		}
+		conn.Shutdown()
+		"ok"
+	}
+
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	let reqHeaders: Map[String, String] = [:]
+	reqHeaders.Set("X-Client-Token", "tok-999")
+	var client = match ConnectCustom(
+		WrapTcpAsCustom(cliTcp, dummy4, dummy5, dummy6),
+		"ws://127.0.0.1:" + port.ToString() + "/ed",
+		ConnectOptions{ headers: reqHeaders; earlyData: edBytes }
+	) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectCustom ed failed: " + e.ToString())
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	t.Equal(client.Headers().GetOr("x-server-ext", ""), "ws-051")
+	t.Equal(client.Headers().GetOr("x-proxy-tier", ""), "edge")
+	t.Equal(client.Headers().GetOr("upgrade", ""), "websocket")
+	match client.ReadEvent() {
+		.Ok(.Binary(echoed)) => {
+			t.Equal(echoed.Len(), edBytes.Len())
+			var i = 0
+			for i < edBytes.Len() {
+				t.Equal(echoed[i], edBytes[i])
+				i += 1
+			}
+		}
+		_ => t.Fail("expected echoed early-data binary frame")
+	}
+	client.Shutdown()
+	t.Equal(serverTask.Join(), "ok")
+	listener.Close()
+
+	// 2. Custom Early-Data header + explicit subprotocol + extra headers over plain TCP
+	var listener2 = match ListenLoopbackForCustomTest(t) {
+		.Some(l) => l
+		.None => return
+	}
+	let port2 = listener2.Port() as I64
+	let ed2 = StringToBytes("0rtt-hello-proxy-payload")
+	let serverTask2 = spawn {
+		let tcp = match listener2.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept2 err: " + e.ToString()
+		}
+		let respH: Map[String, String] = ["X-Relay-Node": "hk-01"]
+		var conn = match AcceptStreamWithOptions(tcp, AcceptOptions{
+			subprotocol: "relay.v1"
+			headers: respH
+			earlyDataHeader: "X-Early-Data"
+		}) {
+			.Ok(c) => c
+			.Err(e) => return "accept2 ws err: " + e.ToString()
+		}
+		let edStr = BytesToString(conn.EarlyData())
+		if edStr != "0rtt-hello-proxy-payload" {
+			conn.Shutdown()
+			return "bad ed2: " + edStr
+		}
+		if let .Err(e) = conn.SendText("ack:" + edStr) {
+			conn.Shutdown()
+			return "send2 err: " + e.ToString()
+		}
+		conn.Shutdown()
+		"ok"
+	}
+	let cliH2: Map[String, String] = ["X-Trace": "abc123"]
+	var client2 = match ConnectWithOptions("ws://127.0.0.1:" + port2.ToString() + "/proxy", ConnectOptions{
+		subprotocol: "relay.v1"
+		headers: cliH2
+		earlyDataHeader: "X-Early-Data"
+		earlyData: ed2
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect2 failed: " + e.ToString())
+			_ = serverTask2.Join()
+			listener2.Close()
+			return
+		}
+	}
+	t.Equal(client2.Headers().GetOr("sec-websocket-protocol", ""), "relay.v1")
+	t.Equal(client2.Headers().GetOr("x-relay-node", ""), "hk-01")
+	match client2.ReadEvent() {
+		.Ok(.Text(s)) => t.Equal(s, "ack:0rtt-hello-proxy-payload")
+		_ => t.Fail("expected ack text from server2")
+	}
+	client2.Shutdown()
+	t.Equal(serverTask2.Join(), "ok")
+	listener2.Close()
+}
+
+@Test
+fun TestEarlyDataCodecAndHeaderValidation(t: ^testing.Test) {
+	// Roundtrip all byte values 0x00..0xFF
+	let allBytes: List[U8] = []
+	var b: I64 = 0
+	for b < 256 {
+		allBytes.Push(b as U8)
+		b += 1
+	}
+	let enc = EncodeEarlyData(allBytes.AsSlice())
+	t.Assert(!enc.Contains("="), "early-data base64url must be unpadded")
+	let dec = match DecodeEarlyData(enc) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("DecodeEarlyData failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(dec.Len(), 256)
+	var i = 0
+	for i < 256 {
+		t.Equal(dec[i], allBytes[i])
+		i += 1
+	}
+
+	// Reject malformed base64url
+	if let .Ok(_) = DecodeEarlyData("!!!not-base64url!!!") {
+		t.Fail("expected invalid base64url error")
+	}
+
+	// Server rejects invalid base64url early-data with 400 Bad Request
+	var badEdListener = match ListenLoopbackForCustomTest(t) {
+		.Some(l) => l
+		.None => return
+	}
+	let badEdPort = badEdListener.Port() as I64
+	let badEdSrvTask = spawn {
+		let tcp = match badEdListener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		match AcceptStreamWithOptions(tcp, AcceptOptions{ earlyDataHeader: "X-Early-Data" }) {
+			.Err(e) => e.kind.ToString()
+			.Ok(c0) => {
+				var c = c0
+				c.Shutdown()
+				"unexpected-ok"
+			}
+		}
+	}
+	let badEdCli = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), badEdPort as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("badEd connect failed: " + e.ToString())
+			_ = badEdSrvTask.Join()
+			badEdListener.Close()
+			return
+		}
+	}
+	var badEdTcp = badEdCli
+	let badReq = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Early-Data: !!!bad!!!\r\n\r\n"
+	_ = badEdTcp.Write(badReq.Bytes())
+	let badRespBuf: List[U8] = []
+	_ = badEdTcp.Read(badRespBuf, 512)
+	let badRespStr = BytesToString(badRespBuf)
+	t.Assert(
+		badRespStr.StartsWith("HTTP/1.1 400 Bad Request"),
+		"expected 400 Bad Request for invalid early-data, got: " + badRespStr
+	)
+	badEdTcp.Close()
+	t.Equal(badEdSrvTask.Join(), "invalid_input")
+	badEdListener.Close()
+
+	// ExtractEarlyData skips matching subprotocol in Sec-WebSocket-Protocol
+	let key = "dGhlIHNhbXBsZSBub25jZQ=="
+	let edPayload = StringToBytes("early-frame")
+	let rawReq = BuildClientHandshakeWithEarlyData(
+		"example.com",
+		"/ws",
+		key,
+		"chat.v1",
+		[:],
+		"Sec-WebSocket-Protocol",
+		edPayload.AsSlice()
+	)
+	let req = match http.ParseRequest(rawReq) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseRequest failed: " + e.ToString())
+			return
+		}
+	}
+	let extracted = match ExtractEarlyData(req, "Sec-WebSocket-Protocol", "chat.v1") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ExtractEarlyData failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToString(extracted), "early-frame")
+
+	// Reject CRLF in earlyDataHeader
+	let dummy = WsCustomTransport{
+		readInto: (_, _) => .Ok(0)
+		writeAll: (_) => .Ok(.())
+		setReadTimeoutMs: (_) => {}
+		close: () => {}
+	}
+	match ConnectCustom(dummy, "ws://127.0.0.1:9/ws", ConnectOptions{ earlyDataHeader: "X-Ed\r\nBad" }) {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF earlyDataHeader")
+		.Ok(_) => t.Fail("expected ConnectCustom to reject CRLF earlyDataHeader")
+	}
+
+	// Reject CRLF in server response headers
+	match UpgradeRequestWithHeaders(req, "", ["X-Bad": "1\r\nInjected: 2"]) {
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput for CRLF response header")
+		.Ok(_) => t.Fail("expected UpgradeRequestWithHeaders to reject CRLF header")
+	}
+}
+
+@Test
+fun TestMultiFrameRelayBufferReuse(t: ^testing.Test) {
+	var listener = match ListenLoopbackForCustomTest(t) {
+		.Some(l) => l
+		.None => return
+	}
+	let port = listener.Port() as I64
+
+	let sizes: List[I64] = [0, 1, 17, 125, 126, 512, 1024, 4096, 8192, 16384]
+	let rounds = 4
+	let totalMsgs = sizes.Len() * rounds
+
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return "accept err: " + e.ToString()
+		}
+		var conn = match AcceptStream(tcp) {
+			.Ok(c) => c
+			.Err(e) => return "accept ws err: " + e.ToString()
+		}
+		let dst: List[U8] = List[U8].WithCapacity(32768)
+		let initialCap = dst.Cap()
+		var count: I64 = 0
+		for count < totalMsgs {
+			match conn.ReadMessageInto(dst) {
+				.Ok(.Some(.Binary)) => {
+					if let .Err(e) = conn.SendBinarySlice(dst.AsSlice()) {
+						conn.Shutdown()
+						return "echo bin err: " + e.ToString()
+					}
+				}
+				.Ok(.Some(.Text)) => {
+					if let .Err(e) = conn.SendText(BytesToString(dst)) {
+						conn.Shutdown()
+						return "echo text err: " + e.ToString()
+					}
+				}
+				.Ok(.None) => {
+					conn.Shutdown()
+					return "unexpected close at " + count.ToString()
+				}
+				.Ok(.Some(_)) => {
+					conn.Shutdown()
+					return "unexpected opcode at " + count.ToString()
+				}
+				.Err(e) => {
+					conn.Shutdown()
+					return "read err at " + count.ToString() + ": " + e.ToString()
+				}
+			}
+			count += 1
+		}
+		// Pre-allocated relay buffer must not have grown or been replaced
+		if dst.Cap() != initialCap {
+			conn.Shutdown()
+			return "relay buffer reallocated: " + initialCap.ToString() + " -> " + dst.Cap().ToString()
+		}
+		// Verify fragmented text + interleaved ping through ReadMessageInto
+		match conn.ReadMessageInto(dst) {
+			.Ok(.Some(.Text)) => {
+				if BytesToString(dst) != "frag-hello-world" {
+					conn.Shutdown()
+					return "bad frag text: " + BytesToString(dst)
+				}
+				if let .Err(e) = conn.SendText(BytesToString(dst)) {
+					conn.Shutdown()
+					return "echo frag err: " + e.ToString()
+				}
+			}
+			_ => {
+				conn.Shutdown()
+				return "expected fragmented text"
+			}
+		}
+		conn.Shutdown()
+		"ok"
+	}
+
+	var client = match Connect("ws://127.0.0.1:" + port.ToString() + "/relay") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			_ = serverTask.Join()
+			listener.Close()
+			return
+		}
+	}
+
+	let sendBuf: List[U8] = List[U8].WithCapacity(32768)
+	let recvBuf: List[U8] = List[U8].WithCapacity(32768)
+	let recvInitialCap = recvBuf.Cap()
+	var r = 0
+	for r < rounds {
+		var si = 0
+		for si < sizes.Len() {
+			let sz = sizes[si]
+			sendBuf.Clear()
+			var k: I64 = 0
+			for k < sz {
+				sendBuf.Push((k * 29 + r * 17 + si * 7 & 0xFF) as U8)
+				k += 1
+			}
+			if let .Err(e) = client.SendBinarySlice(sendBuf.AsSlice()) {
+				t.Fail("send failed at round=" + r.ToString() + " sz=" + sz.ToString() + ": " + e.ToString())
+			}
+			match client.ReadMessageInto(recvBuf) {
+				.Ok(.Some(.Binary)) => {
+					t.Equal(recvBuf.Len(), sz)
+					if sz > 0 {
+						t.Equal(recvBuf[0], sendBuf[0])
+						t.Equal(recvBuf[sz / 2], sendBuf[sz / 2])
+						t.Equal(recvBuf[sz - 1], sendBuf[sz - 1])
+					}
+				}
+				_ => t.Fail("expected echoed binary at round=" + r.ToString() + " sz=" + sz.ToString())
+			}
+			si += 1
+		}
+		r += 1
+	}
+	t.Equal(recvBuf.Cap(), recvInitialCap)
+
+	// Send fragmented text with an interleaved ping
+	var mk = Array[U8, 4].Zero()
+	mk[0] = 0x11u8
+	mk[1] = 0x22u8
+	mk[2] = 0x33u8
+	mk[3] = 0x44u8
+	_ = client.SendFrame(Frame.NewMasked(false, .Text, mk, StringToBytes("frag-")))
+	_ = client.SendFrame(Frame.NewMasked(true, .Ping, mk, StringToBytes("hb")))
+	_ = client.SendFrame(Frame.NewMasked(false, .Continuation, mk, StringToBytes("hello-")))
+	_ = client.SendFrame(Frame.NewMasked(true, .Continuation, mk, StringToBytes("world")))
+
+	// Client ReadMessageInto auto-skips the Pong reply and delivers the echoed text
+	match client.ReadMessageInto(recvBuf) {
+		.Ok(.Some(.Text)) => t.Equal(BytesToString(recvBuf), "frag-hello-world")
+		_ => t.Fail("expected echoed fragmented text")
+	}
+
+	client.Shutdown()
+	t.Equal(serverTask.Join(), "ok")
+	listener.Close()
+}
+
+@Test
+fun TestReadFrameIntoMultiFrameConcatenated(t: ^testing.Test) {
+	// Feed multiple unmasked server frames concatenated into a single custom stream
+	// and verify ReadFrameInto decodes each frame cleanly while reusing one caller buffer.
+	let wire: List[U8] = []
+	_ = EncodeServerFrameInto(wire, .Text, "alpha".Bytes())
+	_ = EncodeServerFrameInto(wire, .Binary, MakePatternBytes(300, 9).AsSlice())
+	_ = EncodeServerFrameInto(wire, .Text, "omega".Bytes())
+
+	let readPos = box atomic.I64.New(0)
+	let custom = WsCustomTransport{
+		readInto: (buf, max) => {
+			let cur = readPos.Load()
+			let avail = wire.Len() - cur
+			if avail <= 0 {
+				return .Ok(0)
+			}
+			let take = if avail < max { avail } else { max }
+			// Deliver in small chunks (17 bytes) to exercise partial-header buffering & scratch swap
+			let step = if take < 17 { take } else { 17 }
+			buf.AppendSlice(wire[cur..cur + step])
+			readPos.Store(cur + step)
+			.Ok(step)
+		}
+		writeAll: (_) => .Ok(.())
+		setReadTimeoutMs: (_) => {}
+		close: () => {}
+	}
+
+	var conn = Conn{
+		isClient: true
+		readBuf: []
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: 32
+		headers: [:]
+		path: "/concat"
+		closed: false
+		closeSent: false
+		writeSem: NewConnWriteLock()
+		transport: .Some(Transport.Custom(custom))
+		writeState: .Some(NewConnWriteState())
+	}
+
+	let dst: List[U8] = List[U8].WithCapacity(1024)
+	let cap0 = dst.Cap()
+
+	match conn.ReadFrameInto(dst) {
+		.Ok(m) => {
+			t.Assert(m.fin, "f1 fin")
+			t.Equal(m.opcode.ToByte(), Opcode.Text.ToByte())
+			t.Equal(BytesToString(dst), "alpha")
+		}
+		.Err(e) => t.Fail("f1 err: " + e.ToString())
+	}
+	match conn.ReadFrameInto(dst) {
+		.Ok(m) => {
+			t.Equal(m.opcode.ToByte(), Opcode.Binary.ToByte())
+			t.Equal(dst.Len(), 300)
+			let expected = MakePatternBytes(300, 9)
+			t.Equal(dst[0], expected[0])
+			t.Equal(dst[149], expected[149])
+			t.Equal(dst[299], expected[299])
+		}
+		.Err(e) => t.Fail("f2 err: " + e.ToString())
+	}
+	match conn.ReadFrameInto(dst) {
+		.Ok(m) => {
+			t.Equal(m.opcode.ToByte(), Opcode.Text.ToByte())
+			t.Equal(BytesToString(dst), "omega")
+		}
+		.Err(e) => t.Fail("f3 err: " + e.ToString())
+	}
+	t.Equal(dst.Cap(), cap0)
+
+	// Verify CompactReadBuf scratch-swap preserves trailing bytes across the 64KB compaction threshold
+	let bigWire: List[U8] = []
+	let bigPayload = MakePatternBytes(70000, 5)
+	_ = EncodeServerFrameInto(bigWire, .Binary, bigPayload.AsSlice())
+	_ = EncodeServerFrameInto(bigWire, .Text, "after-swap".Bytes())
+	var swapConn = Conn{
+		isClient: true
+		readBuf: bigWire
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: [:]
+		path: "/swap"
+		closed: false
+		closeSent: false
+		writeSem: NewConnWriteLock()
+		transport: .Some(Transport.Custom(custom))
+		writeState: .Some(NewConnWriteState())
+	}
+	let swapDst: List[U8] = List[U8].WithCapacity(70000)
+	match swapConn.ReadFrameInto(swapDst) {
+		.Ok(m) => {
+			t.Equal(m.opcode.ToByte(), Opcode.Binary.ToByte())
+			t.Equal(swapDst.Len(), 70000)
+			t.Equal(swapDst[0], bigPayload[0])
+			t.Equal(swapDst[69999], bigPayload[69999])
+		}
+		.Err(e) => t.Fail("swap f1 err: " + e.ToString())
+	}
+	// After consuming >64KB with trailing bytes remaining, CompactReadBuf must have swapped & reset readPos to 0
+	t.Equal(swapConn.readPos, 0)
+	t.Assert(swapConn.readScratch.Cap() >= 70000, "expected readScratch to retain old readBuf capacity for reuse")
+	match swapConn.ReadFrameInto(swapDst) {
+		.Ok(m) => {
+			t.Equal(m.opcode.ToByte(), Opcode.Text.ToByte())
+			t.Equal(BytesToString(swapDst), "after-swap")
+		}
+		.Err(e) => t.Fail("swap f2 err: " + e.ToString())
+	}
+}

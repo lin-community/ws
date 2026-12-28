@@ -28,29 +28,10 @@ pub struct ConnectOptions {
 	pub writeTimeoutMs: I64 = 0
 	/// Extra HTTP headers included in the client opening handshake (CRLF/NUL rejected; reserved WS headers ignored).
 	pub headers: Map[String, String] = [:]
-}
-
-fun ContainsCrLfOrNul(s: String) -> Bool {
-	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'\r' || b == b'\n' || b == 0 as U8 { return true }
-		i += 1
-	}
-	false
-}
-
-fun ValidateExtraHeaders(extraHeaders: Map[String, String]) -> Unit ! WsError {
-	for k in extraHeaders.Keys() {
-		if ContainsCrLfOrNul(k) {
-			return .Err(WsError.New(.InvalidInput, "ws: header name must not contain CR, LF, or NUL"))
-		}
-		let v = extraHeaders.GetOr(k, "")
-		if ContainsCrLfOrNul(v) {
-			return .Err(WsError.New(.InvalidInput, "ws: header value must not contain CR, LF, or NUL"))
-		}
-	}
-	.Ok(.())
+	/// Header name used to send proxy 0-RTT early-data (`""` defaults to `Sec-WebSocket-Protocol` when `earlyData` is non-empty).
+	pub earlyDataHeader: String = ""
+	/// Optional proxy 0-RTT early-data payload encoded as unpadded base64url in `earlyDataHeader`.
+	pub earlyData: List[U8] = []
 }
 
 fun DialWsHost(u: WsUrl, timeoutMs: I64) -> net.TcpStream ! WsError {
@@ -98,8 +79,16 @@ fun ParseRootCaPem(pem: String) -> List[crypto.X509Cert] ! WsError {
 }
 
 fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! WsError {
-	let verifyName = if opts.serverName != "" { opts.serverName } else { host }
-	let roots: List[crypto.X509Cert] = if opts.rootCaPem != "" { try ParseRootCaPem(opts.rootCaPem) } else { [] }
+	let verifyName = if opts.serverName != "" {
+		opts.serverName
+	} else {
+		host
+	}
+	let roots: List[crypto.X509Cert] = if opts.rootCaPem != "" {
+		try ParseRootCaPem(opts.rootCaPem)
+	} else {
+		[]
+	}
 	.Ok(tls.TlsConfig{
 		serverName: verifyName
 		alpn: ["http/1.1"]
@@ -109,10 +98,83 @@ fun ConfigureTlsClient(opts: ConnectOptions, host: String) -> tls.TlsConfig ! Ws
 }
 
 @When(BuildTarget.HAS_NET)
-fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeaders: Map[String, String]) -> Conn ! WsError {
+fun HandshakeOverTransport(
+	stream: ?net.TcpStream,
+	var transport: Transport,
+	u: WsUrl,
+	opts: ConnectOptions,
+	extraHeaders: Map[String, String]
+) -> Conn ! WsError {
+	let key = match GenerateClientKeySecure() {
+		.Ok(k) => k
+		.Err(e) => {
+			transport.Close()
+			CloseOptStream(stream)
+			return .Err(e)
+		}
+	}
+	let reqWire = BuildClientHandshakeWithEarlyData(
+		u.hostHeader,
+		u.path,
+		key,
+		opts.subprotocol,
+		extraHeaders,
+		opts.earlyDataHeader,
+		opts.earlyData.AsSlice()
+	)
+	match transport.WriteAll(reqWire.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			transport.Close()
+			CloseOptStream(stream)
+			return .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
+		}
+	}
+	let headPair = match ReadHttpHeadAndLeftoverTransport(var transport, 16384) {
+		.Ok(p) => p
+		.Err(e) => {
+			transport.Close()
+			CloseOptStream(stream)
+			return .Err(e)
+		}
+	}
+	let respHeaders = match ValidateServerHandshake(headPair.0, key) {
+		.Ok(h) => h
+		.Err(e) => {
+			transport.Close()
+			CloseOptStream(stream)
+			return .Err(e)
+		}
+	}
+	.Ok(Conn{
+		stream: stream
+		isClient: true
+		readBuf: headPair.1
+		readPos: 0
+		assembler: Assembler.New()
+		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+		headers: respHeaders
+		path: u.path
+		closed: false
+		closeSent: false
+		writeSem: NewConnWriteLock()
+		transport: .Some(transport)
+		writeState: .Some(NewConnWriteState())
+	})
+}
+
+@When(BuildTarget.HAS_NET)
+fun ConnectWithOptionsAndHeaders(
+	wsUrl: String,
+	opts: ConnectOptions,
+	extraHeaders: Map[String, String]
+) -> Conn ! WsError {
 	let u = try ParseWsUrl(wsUrl)
 	try ValidateExtraHeaders(extraHeaders)
-	let key = try GenerateClientKeySecure()
+	if ContainsCrLfOrNul(opts.earlyDataHeader) {
+		return .Err(WsError.New(.InvalidInput, "ws: earlyDataHeader must not contain CR, LF, or NUL"))
+	}
 	let tcp = try DialWsHost(u, opts.readTimeoutMs)
 	var tcpAlias = tcp
 	let effReadMs = if opts.readTimeoutMs > 0 {
@@ -149,7 +211,9 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 			.Err(e) => {
 				tcpAlias.Close()
 				let msg = e.ToString()
-				if msg.StartsWith("tls:") { return .Err(WsError.New(.Tls, msg)) }
+				if msg.StartsWith("tls:") {
+					return .Err(WsError.New(.Tls, msg))
+				}
 				return .Err(WsError.New(.Tls, "tls: " + msg))
 			}
 		}
@@ -163,47 +227,23 @@ fun ConnectWithOptionsAndHeaders(wsUrl: String, opts: ConnectOptions, extraHeade
 		return .Err(WsError.New(.InvalidInput, "ws: unsupported URL scheme: " + u.scheme))
 	}
 
-	let reqWire = BuildClientHandshake(u.hostHeader, u.path, key, opts.subprotocol, extraHeaders)
-	match transport.WriteAll(reqWire.Bytes()) {
-		.Ok(_) => {}
-		.Err(e) => {
-			transport.Close()
-			tcpAlias.Close()
-			return .Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
-		}
+	HandshakeOverTransport(.Some(tcpAlias), var transport, u, opts, extraHeaders)
+}
+
+/// Performs the RFC 6455 client opening handshake over a pluggable `WsCustomTransport`
+/// (e.g. community `tls` uTLS/REALITY stream, `smart-socket` Hijack stream, or in-memory pipe).
+@When(BuildTarget.HAS_NET)
+pub fun ConnectCustom(custom: WsCustomTransport, wsUrl: String, opts: ConnectOptions) -> Conn ! WsError {
+	let u = try ParseWsUrl(wsUrl)
+	try ValidateExtraHeaders(opts.headers)
+	if ContainsCrLfOrNul(opts.earlyDataHeader) {
+		return .Err(WsError.New(.InvalidInput, "ws: earlyDataHeader must not contain CR, LF, or NUL"))
 	}
-	let headPair = match ReadHttpHeadAndLeftoverTransport(var transport, 16384) {
-		.Ok(p) => p
-		.Err(e) => {
-			transport.Close()
-			tcpAlias.Close()
-			return .Err(e)
-		}
+	var transport = Transport.Custom(custom)
+	if opts.readTimeoutMs > 0 {
+		transport.SetReadTimeoutMs(opts.readTimeoutMs)
 	}
-	let respHeaders = match ValidateServerHandshake(headPair.0, key) {
-		.Ok(h) => h
-		.Err(e) => {
-			transport.Close()
-			tcpAlias.Close()
-			return .Err(e)
-		}
-	}
-	.Ok(Conn{
-		stream: .Some(tcpAlias)
-		isClient: true
-		readBuf: headPair.1
-		readPos: 0
-		assembler: Assembler.New()
-		maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
-		recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
-		headers: respHeaders
-		path: u.path
-		closed: false
-		closeSent: false
-		writeSem: NewConnWriteLock()
-		transport: .Some(transport)
-		writeState: .Some(NewConnWriteState())
-	})
+	HandshakeOverTransport(.None, var transport, u, opts, opts.headers)
 }
 
 /// Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.

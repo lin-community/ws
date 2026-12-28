@@ -75,7 +75,7 @@ def Assembler {
 					if frame.payload.Len() == 0 {
 						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
 					}
-					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let code = ((frame.payload[0] as I64) << 8) | (frame.payload[1] as I64)
 					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
 					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
 				}
@@ -114,7 +114,9 @@ def Assembler {
 			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}
 		AppendBytes(self.buffer, frame.payload)
-		if !frame.fin { return .Ok(.None) }
+		if !frame.fin {
+			return .Ok(.None)
+		}
 
 		let op = self.msgOpcode
 		let completed = CloneBytes(self.buffer)
@@ -144,7 +146,7 @@ def Assembler {
 					if frame.payload.Len() == 0 {
 						return .Ok(.Some(Event.Close(CloseCode.NO_STATUS_RCVD, "")))
 					}
-					let code = frame.payload[0] as I64 << 8 | frame.payload[1] as I64
+					let code = ((frame.payload[0] as I64) << 8) | (frame.payload[1] as I64)
 					let reasonBytes = SliceBytes(frame.payload, 2, frame.payload.Len())
 					return .Ok(.Some(Event.Close(code, BytesToString(reasonBytes))))
 				}
@@ -183,7 +185,9 @@ def Assembler {
 			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}
 		AppendBytes(self.buffer, frame.payload)
-		if !frame.fin { return .Ok(.None) }
+		if !frame.fin {
+			return .Ok(.None)
+		}
 
 		let op = self.msgOpcode
 		let completed = self.buffer
