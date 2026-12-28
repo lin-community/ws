@@ -151,6 +151,7 @@ fun ValidateFrameForSend(frame: Frame) -> Unit ! WsError {
 	ValidateSliceForSend(frame.fin, frame.opcode, frame.payload.AsSlice())
 }
 
+@NoGC
 fun FrameHeaderLen(payloadLen: I64, masked: Bool) -> I64 {
 	let lenBytes = if payloadLen < 126 {
 		0
@@ -171,36 +172,42 @@ fun AppendFrameHeaderBytes(
 	maskKey: Array[U8, 4],
 	payloadLen: I64,
 ) {
+	var hdr: Array[U8, 14] = Array.Zero()
 	let n = payloadLen
 	let finBit = if fin { 0x80 } else { 0x00 }
-	dst.Push((finBit | (opcode.ToByte() as I64)) as U8)
+	hdr[0] = (finBit | (opcode.ToByte() as I64)) as U8
 
 	let maskBit = if masked { 0x80 } else { 0x00 }
+	var hLen: I64 = 2
 	if n < 126 {
-		dst.Push((maskBit | n) as U8)
+		hdr[1] = (maskBit | n) as U8
 	} else if n <= 65535 {
-		dst.Push((maskBit | 126) as U8)
-		dst.Push(((n >> 8) & 0xFF) as U8)
-		dst.Push((n & 0xFF) as U8)
+		hdr[1] = (maskBit | 126) as U8
+		hdr[2] = ((n >> 8) & 0xFF) as U8
+		hdr[3] = (n & 0xFF) as U8
+		hLen = 4
 	} else {
-		dst.Push((maskBit | 127) as U8)
+		hdr[1] = (maskBit | 127) as U8
 		let u = n as U64
-		dst.Push(((u >> (56 as U64)) & (0x7F as U64)) as U8)
-		dst.Push(((u >> (48 as U64)) & (0xFF as U64)) as U8)
-		dst.Push(((u >> (40 as U64)) & (0xFF as U64)) as U8)
-		dst.Push(((u >> (32 as U64)) & (0xFF as U64)) as U8)
-		dst.Push(((u >> (24 as U64)) & (0xFF as U64)) as U8)
-		dst.Push(((u >> (16 as U64)) & (0xFF as U64)) as U8)
-		dst.Push(((u >> (8 as U64)) & (0xFF as U64)) as U8)
-		dst.Push((u & (0xFF as U64)) as U8)
+		hdr[2] = ((u >> 56u64) & 0x7Fu64) as U8
+		hdr[3] = ((u >> 48u64) & 0xFFu64) as U8
+		hdr[4] = ((u >> 40u64) & 0xFFu64) as U8
+		hdr[5] = ((u >> 32u64) & 0xFFu64) as U8
+		hdr[6] = ((u >> 24u64) & 0xFFu64) as U8
+		hdr[7] = ((u >> 16u64) & 0xFFu64) as U8
+		hdr[8] = ((u >> 8u64) & 0xFFu64) as U8
+		hdr[9] = (u & 0xFFu64) as U8
+		hLen = 10
 	}
 
 	if masked {
-		dst.Push(maskKey[0])
-		dst.Push(maskKey[1])
-		dst.Push(maskKey[2])
-		dst.Push(maskKey[3])
+		hdr[hLen] = maskKey[0]
+		hdr[hLen + 1] = maskKey[1]
+		hdr[hLen + 2] = maskKey[2]
+		hdr[hLen + 3] = maskKey[3]
+		hLen += 4
 	}
+	dst.AppendSlice(hdr.AsSlice()[0..hLen])
 }
 
 fun AppendFramePayloadBytes(dst: List[U8], payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {

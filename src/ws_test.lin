@@ -4280,6 +4280,75 @@ fun TestWsStructuredErrors(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestMaskSimdAdversarialBoundaries(t: ^testing.Test) {
+	let key: Array[U8, 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+	let sizes: List[I64] = [
+		0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129,
+		255, 256, 257,
+	]
+	for n in sizes {
+		let src = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			src.Push((i * 73 + 19 & 0xFF) as U8)
+			i += 1
+		}
+		let expected = List[U8].WithCapacity(n)
+		MaskSliceIntoScalar(expected, src.AsSlice(), key)
+
+		let actual = List[U8].WithCapacity(n)
+		MaskSliceInto(actual, src.AsSlice(), key)
+		t.Equal(actual.Len(), expected.Len())
+		i = 0
+		for i < n {
+			t.Equal(actual[i], expected[i])
+			i += 1
+		}
+
+		// Verify MaskInPlace at offset 0 and non-zero offset 3 (unaligned start)
+		let padded = List[U8].WithCapacity(n + 5)
+		padded.Push(0xAAu8)
+		padded.Push(0xBBu8)
+		padded.Push(0xCCu8)
+		padded.AppendSlice(src.AsSlice())
+		padded.Push(0xDDu8)
+		padded.Push(0xEEu8)
+		MaskInPlace(padded, 3, n, key)
+		t.Equal(padded[0], 0xAAu8)
+		t.Equal(padded[1], 0xBBu8)
+		t.Equal(padded[2], 0xCCu8)
+		t.Equal(padded[3 + n], 0xDDu8)
+		t.Equal(padded[4 + n], 0xEEu8)
+		i = 0
+		for i < n {
+			t.Equal(padded[3 + i], expected[i])
+			i += 1
+		}
+
+		// Verify EncodeSliceInto + DecodeFrameInto round-trip
+		let wire = List[U8].WithCapacity(n + 16)
+		match EncodeSliceInto(wire, true, .Binary, true, key, src.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("EncodeSliceInto failed for n=" + n.ToString() + ": " + e.ToString())
+		}
+		let dec = List[U8].WithCapacity(n)
+		match DecodeFrameInto(dec, wire.AsSlice(), 0, true, 1048576) {
+			.Ok(.Some(pair)) => {
+				t.Equal(pair.0.payloadLen, n)
+				t.Equal(pair.1, wire.Len())
+				t.Equal(dec.Len(), n)
+				i = 0
+				for i < n {
+					t.Equal(dec[i], src[i])
+					i += 1
+				}
+			}
+			_ => t.Fail("DecodeFrameInto failed for n=" + n.ToString())
+		}
+	}
+}
+
 @Bench
 fun BenchWsMaskInPlace64KB(b: ^testing.Bench) {
 	let buf = BenchMakePayload(65536)
