@@ -454,7 +454,7 @@ pub fun ExtractEarlyData(req: http.Request, headerName: String, subprotocol: Str
 	if rawVal == "" {
 		return .Ok([])
 	}
-	if target == "sec-websocket-protocol" && rawVal.Contains(",") {
+	if target == "sec-websocket-protocol" {
 		let parts = rawVal.Split(",")
 		let skipProto = subprotocol.Trim()
 		var candidate = ""

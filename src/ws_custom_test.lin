@@ -480,6 +480,33 @@ fun TestEarlyDataCodecAndHeaderValidation(t: ^testing.Test) {
 	}
 	t.Equal(BytesToString(extracted), "early-frame")
 
+	// Single-token Sec-WebSocket-Protocol matching configured subprotocol must return empty early-data
+	let rawNoEd1 = BuildClientHandshake("example.com", "/ws", key, "relay.v1", [:])
+	let reqNoEd1 = match http.ParseRequest(rawNoEd1) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseRequest noEd1 failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractEarlyData(reqNoEd1, "Sec-WebSocket-Protocol", "relay.v1") {
+		.Ok(v) => t.Equal(v.Len(), 0)
+		.Err(e) => t.Fail("expected empty early-data for single matching subprotocol relay.v1, got: " + e.ToString())
+	}
+
+	let rawNoEd2 = BuildClientHandshake("example.com", "/ws", key, "chat", [:])
+	let reqNoEd2 = match http.ParseRequest(rawNoEd2) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseRequest noEd2 failed: " + e.ToString())
+			return
+		}
+	}
+	match ExtractEarlyData(reqNoEd2, "Sec-WebSocket-Protocol", "chat") {
+		.Ok(v) => t.Equal(v.Len(), 0)
+		.Err(e) => t.Fail("expected empty early-data for single base64url-valid subprotocol chat, got: " + e.ToString())
+	}
+
 	// Reject CRLF in earlyDataHeader
 	let dummy = WsCustomTransport{
 		readInto: (_, _) => .Ok(0)
