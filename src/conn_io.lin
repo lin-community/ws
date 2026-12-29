@@ -82,6 +82,10 @@ def Conn {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
 		LockWrite(self.writeSem)
+		if self.IsClosed() {
+			UnlockWrite(self.writeSem)
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
 			maskKey = match NextMaskKeyLocked(self.writeState) {
@@ -291,6 +295,21 @@ def Conn {
 			DEFAULT_RECV_CHUNK_BYTES
 		}
 		copy
+	}
+
+	/// Sets the maximum single-frame payload size in bytes (`< 0` disables the limit).
+	pub fun SetMaxFrameBytes(var self, maxBytes: I64) {
+		self.maxFrameBytes = maxBytes
+	}
+
+	/// Sets the maximum reassembled message size in bytes (`< 0` disables the limit).
+	pub fun SetMaxMessageBytes(var self, maxBytes: I64) {
+		self.assembler.maxMessageBytes = maxBytes
+	}
+
+	/// Returns the configured maximum reassembled message size in bytes.
+	pub fun MaxMessageBytes(self) -> I64 {
+		self.assembler.maxMessageBytes
 	}
 
 	fun CompactReadBuf(var self) {
@@ -533,7 +552,7 @@ def Conn {
 		if !self.IsClosed() && !self.IsCloseSent() {
 			let code = if err.message.Contains("UTF-8") {
 				CloseCode.INVALID_PAYLOAD
-			} else if err.kind == .LimitExceeded {
+			} else if err.kind == .LimitExceeded && !err.message.Contains("control frame") {
 				CloseCode.MESSAGE_TOO_BIG
 			} else {
 				CloseCode.PROTOCOL_ERROR
@@ -553,48 +572,70 @@ def Conn {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
 		for {
-			let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
+			let hdrOpt = match DecodeFrameHeader(self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
 				.Ok(v) => v
 				.Err(e) => {
 					self.FailProtocol(e)
 					return .Err(e)
 				}
 			}
-			match decoded {
-				.Some(pair) => {
-					let frame = pair.0
-					self.readPos = pair.1
-					self.CompactReadBuf()
-					let maybeEv = match self.assembler.FeedOwned(frame) {
+			match hdrOpt {
+				.Some(hdr) => {
+					if let .Err(e) = self.assembler.PreflightHeader(hdr) {
+						self.FailProtocol(e)
+						return .Err(e)
+					}
+					if self.readBuf.Len() - self.readPos < hdr.totalLen {
+						try self.ReadMoreIntoBuf()
+						continue
+					}
+					let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
 						.Ok(v) => v
 						.Err(e) => {
 							self.FailProtocol(e)
 							return .Err(e)
 						}
 					}
-					if let .Some(ev) = maybeEv {
-						match ev {
-							.Ping(data) => {
-								if !self.IsCloseSent() {
-									match self.SendPong(data) {
-										.Ok(_) => {}
-										.Err(e) => {
-											self.Shutdown()
-											return .Err(e)
+					match decoded {
+						.Some(pair) => {
+							let frame = pair.0
+							self.readPos = pair.1
+							self.CompactReadBuf()
+							let maybeEv = match self.assembler.FeedOwned(frame) {
+								.Ok(v) => v
+								.Err(e) => {
+									self.FailProtocol(e)
+									return .Err(e)
+								}
+							}
+							if let .Some(ev) = maybeEv {
+								match ev {
+									.Ping(data) => {
+										if !self.IsCloseSent() {
+											match self.SendPong(data) {
+												.Ok(_) => {}
+												.Err(e) => {
+													self.Shutdown()
+													return .Err(e)
+												}
+											}
 										}
+										return .Ok(Event.Ping(data))
 									}
+									.Close(code, reason) => {
+										if !self.IsCloseSent() {
+											let replyPayload = BuildCloseReplyPayload(code)
+											_ = self.SendCloseOnce(replyPayload)
+										}
+										self.Shutdown()
+										return .Ok(Event.Close(code, reason))
+									}
+									_ => return .Ok(ev)
 								}
-								return .Ok(Event.Ping(data))
 							}
-							.Close(code, reason) => {
-								if !self.IsCloseSent() {
-									let replyPayload = BuildCloseReplyPayload(code)
-									_ = self.SendCloseOnce(replyPayload)
-								}
-								self.Shutdown()
-								return .Ok(Event.Close(code, reason))
-							}
-							_ => return .Ok(ev)
+						}
+						.None => {
+							try self.ReadMoreIntoBuf()
 						}
 					}
 				}
@@ -658,6 +699,40 @@ def Conn {
 			}
 			match hdrOpt {
 				.Some(hdr) => {
+					let msgLimit = self.assembler.maxMessageBytes
+					if hdr.opcode.IsData() {
+						if inProgress {
+							let e = WsError.New(
+								.Protocol,
+								"ws: unexpected new data frame while fragmented message is incomplete",
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+						if msgLimit >= 0 && hdr.payloadLen > msgLimit {
+							let e = WsError.New(.LimitExceeded, "ws: message payload exceeds maxMessageBytes limit")
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+					} else if !hdr.opcode.IsControl() {
+						// Opcode.Continuation
+						if !inProgress {
+							let e = WsError.New(
+								.Protocol,
+								"ws: unexpected Continuation frame without active fragmented message",
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+						if msgLimit >= 0 && hdr.payloadLen > msgLimit - dst.Len() {
+							let e = WsError.New(
+								.LimitExceeded,
+								"ws: reassembled fragmented message exceeds maxMessageBytes limit",
+							)
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+					}
 					if self.readBuf.Len() - self.readPos < hdr.totalLen {
 						try self.ReadMoreIntoBuf()
 						continue
@@ -723,14 +798,6 @@ def Conn {
 							}
 						}
 					} else if hdr.opcode.IsData() {
-						if inProgress {
-							let e = WsError.New(
-								.Protocol,
-								"ws: unexpected new data frame while fragmented message is incomplete",
-							)
-							self.FailProtocol(e)
-							return .Err(e)
-						}
 						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
 							.Ok(.Some(pair)) => pair
 							.Ok(.None) => {
@@ -756,22 +823,6 @@ def Conn {
 						msgOpcode = hdr.opcode
 					} else {
 						// Opcode.Continuation
-						if !inProgress {
-							let e = WsError.New(
-								.Protocol,
-								"ws: unexpected Continuation frame without active fragmented message",
-							)
-							self.FailProtocol(e)
-							return .Err(e)
-						}
-						if self.maxFrameBytes >= 0 && dst.Len() + hdr.payloadLen > self.maxFrameBytes {
-							let e = WsError.New(
-								.LimitExceeded,
-								"ws: reassembled fragmented message exceeds maxMessageBytes limit",
-							)
-							self.FailProtocol(e)
-							return .Err(e)
-						}
 						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
 							.Ok(.Some(pair)) => pair
 							.Ok(.None) => {

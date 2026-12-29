@@ -184,6 +184,10 @@ def ConnWriter {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
 		LockWrite(self.writeSem)
+		if self.writeState.closed.Load() {
+			UnlockWrite(self.writeSem)
+			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
 			maskKey = match NextMaskKeyFromState(self.writeState) {

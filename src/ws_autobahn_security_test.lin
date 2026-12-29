@@ -1,0 +1,1027 @@
+//! Autobahn RFC 6455 Torture & Security Hardening Suite (Sections 1, 2, 5, 6, 7, 9 + §4.2 Handshake):
+//! - Fragmentation + interleaved Ping/Pong/Close control frames; Continuation / Data state violations
+//! - Strict RFC 3629 UTF-8 (1/2/3/4-byte, multi-byte split across frames, overlong, surrogates, >U+10FFFF, lone continuation, truncated at FIN=1, invalid Close reason)
+//! - Control frames (FIN=0, >125B -> Close 1002 PROTOCOL_ERROR), reserved opcodes (0x3..0x7, 0xB..0xF), RSV1/2/3, Close status codes (0..999, 1004, 1005, 1006, 1015..2999, >=5000, 1B payload)
+//! - Masking direction enforcement & Bomb DoS fail-closed pre-allocation (1 GiB 64-bit length, MSB=1, non-minimal 16/64-bit, multi-fragment pre-flight header rejection)
+//! - RFC 6455 §4.2 Handshake verifier + single-port `AcceptUpgradeWithOptions` / `AcceptUpgradeTls` with pipelined leftover frames
+//! - 8-coroutine concurrent codec/loopback + `SplitPlain` `--race` stress
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.crypto
+import std.http
+import std.io
+import std.net
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+fun MakeTestMask(a: U8, b: U8, c: U8, d: U8) -> Array[U8, 4] {
+	var m = Array[U8, 4].Zero()
+	m[0] = a
+	m[1] = b
+	m[2] = c
+	m[3] = d
+	m
+}
+
+fun MakeRawFrame(
+	fin: Bool,
+	rsv: U8,
+	opcodeRaw: U8,
+	masked: Bool,
+	maskKey: Array[U8, 4],
+	payload: Slice[U8],
+) -> List[U8] {
+	let n = payload.Len()
+	let out = List[U8].WithCapacity(14 + n)
+	let finBit = if fin { 0x80u8 } else { 0x00u8 }
+	out.Push(finBit | (rsv & 0x70u8) | (opcodeRaw & 0x0Fu8))
+	let maskBit = if masked { 0x80u8 } else { 0x00u8 }
+	if n < 126 {
+		out.Push(maskBit | (n as U8))
+	} else if n <= 65535 {
+		out.Push(maskBit | 126u8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	} else {
+		out.Push(maskBit | 127u8)
+		let u = n as U64
+		out.Push(((u >> 56u64) & 0x7Fu64) as U8)
+		out.Push(((u >> 48u64) & 0xFFu64) as U8)
+		out.Push(((u >> 40u64) & 0xFFu64) as U8)
+		out.Push(((u >> 32u64) & 0xFFu64) as U8)
+		out.Push(((u >> 24u64) & 0xFFu64) as U8)
+		out.Push(((u >> 16u64) & 0xFFu64) as U8)
+		out.Push(((u >> 8u64) & 0xFFu64) as U8)
+		out.Push((u & 0xFFu64) as U8)
+	}
+	if masked {
+		out.Push(maskKey[0])
+		out.Push(maskKey[1])
+		out.Push(maskKey[2])
+		out.Push(maskKey[3])
+		if n > 0 {
+			MaskSliceInto(out, payload, maskKey)
+		}
+	} else if n > 0 {
+		out.AppendSlice(payload)
+	}
+	out
+}
+
+// --- Autobahn Section 5: Fragmentation & Interleaved Control Frames ---
+
+@Test
+fun TestAutobahnSection5FragmentationAndInterleavedControls(t: ^testing.Test) {
+	var assembler = Assembler.New()
+
+	// 1. Multi-fragment Text with interleaved Ping, Pong, and empty continuation fragments.
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, StringToBytes("Hello, ")))))
+	t.Assert(assembler.IsFragmented())
+
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.Ping(StringToBytes("ping-1"))))) {
+		.Ping(d) => t.Equal(BytesToString(d), "ping-1")
+		_ => t.Fail("expected interleaved Ping")
+	}
+	t.Assert(assembler.IsFragmented())
+
+	// Empty middle continuation frame is legal per RFC 6455 §5.4.
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Continuation, []))))
+
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.Pong(StringToBytes("unsolicited-pong"))))) {
+		.Pong(d) => t.Equal(BytesToString(d), "unsolicited-pong")
+		_ => t.Fail("expected interleaved Pong")
+	}
+	t.Assert(assembler.IsFragmented())
+
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, StringToBytes("Autobahn!"))))) {
+		.Text(s) => t.Equal(s, "Hello, Autobahn!")
+		_ => t.Fail("expected completed Text message")
+	}
+	t.Assert(!assembler.IsFragmented())
+
+	// 2. Multi-fragment Binary with interleaved Close mid-fragment.
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Binary, [0x01u8, 0x02u8]))))
+	let closeFrame = t.AssertOk(Frame.Close(CloseCode.NORMAL_CLOSURE, "mid-frag-bye"))
+	match t.AssertSome(t.AssertOk(assembler.Feed(closeFrame))) {
+		.Close(code, reason) => {
+			t.Equal(code, CloseCode.NORMAL_CLOSURE)
+			t.Equal(reason, "mid-frag-bye")
+		}
+		_ => t.Fail("expected interleaved Close")
+	}
+	// Fragmentation state remains intact until reset/completed.
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, [0x03u8, 0x04u8])))) {
+		.Binary(b) => {
+			t.Equal(b.Len(), 4)
+			t.Equal(b[0], 0x01u8)
+			t.Equal(b[3], 0x04u8)
+		}
+		_ => t.Fail("expected completed Binary message")
+	}
+
+	// 3. Empty 3-fragment Text message (FIN=0 "", FIN=0 "", FIN=1 "") -> "".
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, []))))
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Continuation, []))))
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, [])))) {
+		.Text(s) => t.Equal(s, "")
+		_ => t.Fail("expected empty Text")
+	}
+
+	// 4. Reject Continuation (FIN=0 and FIN=1) without active fragmented message.
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(false, .Continuation, StringToBytes("orphan")))).kind, .Protocol)
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(true, .Continuation, StringToBytes("orphan")))).kind, .Protocol)
+
+	// 5. Reject new Text or Binary data frame (FIN=0 and FIN=1) while fragmented message is unfinished.
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, StringToBytes("part1")))))
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(true, .Text, StringToBytes("illegal")))).kind, .Protocol)
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(false, .Text, StringToBytes("illegal")))).kind, .Protocol)
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(true, .Binary, [0x00u8]))).kind, .Protocol)
+	t.Equal(t.AssertErr(assembler.Feed(Frame.New(false, .Binary, [0x00u8]))).kind, .Protocol)
+	assembler.Reset()
+	t.Assert(!assembler.IsFragmented())
+}
+
+// --- Autobahn Section 6: Strict RFC 3629 UTF-8 Validation ---
+
+@Test
+fun TestAutobahnSection6StrictUtf8AndSplitCodepoints(t: ^testing.Test) {
+	// 1. Valid 1, 2, 3, and 4-byte UTF-8 boundary codepoints:
+	//    U+0000, U+007F, U+0080 (C2 80), U+07FF (DF BF),
+	//    U+0800 (E0 A0 80), U+D7FF (ED 9F BF), U+E000 (EE 80 80), U+FFFF (EF BF BF),
+	//    U+10000 (F0 90 80 80), U+1F600 (F0 9F 98 80), U+10FFFF (F4 8F BF BF).
+	let validAll: List[U8] = [
+		0x00u8, 0x7Fu8, 0xC2u8, 0x80u8, 0xDFu8, 0xBFu8, 0xE0u8, 0xA0u8, 0x80u8, 0xEDu8, 0x9Fu8,
+		0xBFu8, 0xEEu8, 0x80u8, 0x80u8, 0xEFu8, 0xBFu8, 0xBFu8, 0xF0u8, 0x90u8, 0x80u8, 0x80u8,
+		0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8,
+	]
+	t.Assert(IsValidUtf8(validAll), "valid UTF-8 boundaries rejected")
+
+	// 2. Multi-byte codepoints split across frame boundaries:
+	//    a) 4-byte emoji U+1F600 (F0 9F 98 80) split 2+2 bytes across two frames.
+	var assembler = Assembler.New()
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, [0xF0u8, 0x9Fu8]))))
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, [0x98u8, 0x80u8])))) {
+		.Text(s) => t.Equal(s, "😀")
+		_ => t.Fail("expected 2+2 split 4-byte emoji")
+	}
+
+	//    b) 4-byte emoji split 1+1+1+1 bytes with interleaved Ping!
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, [0xF0u8]))))
+	_ = t.AssertSome(t.AssertOk(assembler.Feed(Frame.Ping([b'x']))))
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Continuation, [0x9Fu8]))))
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Continuation, [0x98u8]))))
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, [0x80u8])))) {
+		.Text(s) => t.Equal(s, "😀")
+		_ => t.Fail("expected 1+1+1+1 split 4-byte emoji")
+	}
+
+	//    c) 3-byte CJK "中" (E4 B8 AD) split 1+2 and 2-byte "é" (C3 A9) split 1+1.
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, [0xE4u8]))))
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Continuation, [0xB8u8, 0xADu8, 0xC3u8]))))
+	match t.AssertSome(t.AssertOk(assembler.Feed(Frame.New(true, .Continuation, [0xA9u8])))) {
+		.Text(s) => t.Equal(s, "中é")
+		_ => t.Fail("expected split 3-byte + 2-byte UTF-8")
+	}
+
+	// 3. Fail-closed rejection of EVERY classic Autobahn §6 invalid UTF-8 class!
+	let badUtf8Cases: List[List[U8]] = [
+		[0xC0u8, 0xAFu8],
+		[0xC0u8, 0x80u8],
+		[0xC1u8, 0xBFu8],
+		[0xE0u8, 0x80u8, 0xAFu8],
+		[0xE0u8, 0x9Fu8, 0xBFu8],
+		[0xF0u8, 0x80u8, 0x80u8, 0xAFu8],
+		[0xF0u8, 0x8Fu8, 0xBFu8, 0xBFu8],
+		[0xEDu8, 0xA0u8, 0x80u8],
+		[0xEDu8, 0xAFu8, 0xBFu8],
+		[0xEDu8, 0xB0u8, 0x80u8],
+		[0xEDu8, 0xBFu8, 0xBFu8],
+		[0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8, 0x80u8],
+		[0xF4u8, 0x90u8, 0x80u8, 0x80u8],
+		[0xF5u8, 0x80u8, 0x80u8, 0x80u8],
+		[0xFEu8],
+		[0xFFu8],
+		[0x80u8],
+		[0xBFu8],
+		[b'a', 0x80u8, b'b'],
+		[0xC2u8],
+		[0xE4u8, 0xB8u8],
+		[0xF0u8, 0x9Fu8, 0x98u8],
+		[0xC2u8, 0x20u8],
+		[0xE4u8, 0xB8u8, 0x20u8],
+		[0xF0u8, 0x9Fu8, 0x98u8, 0x20u8],
+	]
+	// Overlong 2-byte: '/' = 0xC0 0xAF, NUL = 0xC0 0x80, max overlong = 0xC1 0xBF
+	// Overlong 3-byte: 0xE0 0x80 0xAF, 0xE0 0x9F 0xBF
+	// Overlong 4-byte: 0xF0 0x80 0x80 0xAF, 0xF0 0x8F 0xBF 0xBF
+	// UTF-16 surrogates: U+D800 (ED A0 80), U+DBFF (ED AF BF), U+DC00 (ED B0 80), U+DFFF (ED BF BF)
+	// Surrogate pair (CESU-8 / WTF-8)
+	// Codepoints > U+10FFFF: U+110000 (F4 90 80 80), F5 80 80 80, FE, FF
+	// Lone continuation bytes
+	// Truncated 2-, 3-, 4-byte sequences at FIN=1
+	// Invalid continuation byte inside sequence
+
+	var ci: I64 = 0
+	for ci < badUtf8Cases.Len() {
+		let bad = badUtf8Cases[ci]
+		t.Assert(!IsValidUtf8(bad), "case " + ci.ToString() + " should fail IsValidUtf8")
+		// Single-frame Text rejection
+		t.Equal(t.AssertErr(assembler.Feed(Frame.New(true, .Text, bad))).kind, .Protocol)
+		// Fragmented Text rejection at FIN=1 (split after first byte when len >= 2)
+		if bad.Len() >= 2 {
+			t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Text, bad[0..1].ToList()))))
+			t.Equal(
+				t.AssertErr(assembler.Feed(Frame.New(true, .Continuation, bad[1..bad.Len()].ToList()))).kind,
+				.Protocol,
+			)
+		}
+		// Close reason UTF-8 rejection (both Assembler and DecodeFrame/DecodeFrameInto!)
+		let closeBody = List[U8].WithCapacity(2 + bad.Len())
+		closeBody.Push(0x03u8)
+		closeBody.Push(0xE8u8) // 1000
+		closeBody.AppendSlice(bad.AsSlice())
+		t.Equal(t.AssertErr(assembler.Feed(Frame.New(true, .Close, closeBody))).kind, .Protocol)
+		let wire = MakeRawFrame(true, 0u8, 0x8u8, false, Array[U8, 4].Zero(), closeBody.AsSlice())
+		t.Equal(t.AssertErr(DecodeFrame(wire, false, 1024)).kind, .Protocol)
+		let dst: List[U8] = []
+		t.Equal(t.AssertErr(DecodeFrameInto(dst, wire.AsSlice(), 0, false, 1024)).kind, .Protocol)
+		t.Equal(dst.Len(), 0)
+		ci += 1
+	}
+}
+
+// --- Autobahn Sections 2, 3, 4 & 7: Control Frames, RSV Bits, Reserved Opcodes, Close Codes ---
+
+@Test
+fun TestAutobahnSections2_3_4_7ControlFramesRsvOpcodesAndCloseCodes(t: ^testing.Test) {
+	let mk = MakeTestMask(0x12u8, 0x34u8, 0x56u8, 0x78u8)
+
+	// 1. Reject fragmented control frames (FIN=0) on Ping (0x9), Pong (0xA), Close (0x8).
+	let ctrlOps: Array[U8, 3] = [0x8u8, 0x9u8, 0xAu8]
+	var i: I64 = 0
+	for i < ctrlOps.Len() {
+		let op = ctrlOps[i]
+		let wFrag = MakeRawFrame(false, 0u8, op, true, mk, b"hi")
+		t.Equal(t.AssertErr(DecodeFrameHeader(wFrag.AsSlice(), 0, true, 1024)).kind, .Protocol)
+		t.Equal(t.AssertErr(DecodeFrame(wFrag, true, 1024)).kind, .Protocol)
+
+		// 2. Reject control frames with payload > 125B (126-byte 16-bit header & 65536-byte 64-bit header).
+		let big126: List[U8] = [
+			0x80u8 | op, 0x80u8 | 126u8, 0x00u8, 126u8, mk[0], mk[1], mk[2], mk[3],
+		]
+		t.Equal(t.AssertErr(DecodeFrameHeader(big126.AsSlice(), 0, true, 1024)).kind, .LimitExceeded)
+		let big127: List[U8] = [0x80u8 | op, 0x80u8 | 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+		t.Equal(t.AssertErr(DecodeFrameHeader(big127.AsSlice(), 0, true, 1024)).kind, .LimitExceeded)
+		i += 1
+	}
+
+	// 3. Reject EVERY reserved opcode (0x3..0x7, 0xB..0xF).
+	let reservedOps: Array[U8, 10] = [
+		0x3u8, 0x4u8, 0x5u8, 0x6u8, 0x7u8, 0xBu8, 0xCu8, 0xDu8, 0xEu8, 0xFu8,
+	]
+	i = 0
+	for i < reservedOps.Len() {
+		let w = MakeRawFrame(true, 0u8, reservedOps[i], false, Array[U8, 4].Zero(), b"")
+		t.Equal(t.AssertErr(DecodeFrameHeader(w.AsSlice(), 0, false, 1024)).kind, .Protocol)
+		t.AssertNone(Opcode.FromByte(reservedOps[i]))
+		i += 1
+	}
+
+	// 4. Reject non-zero RSV1/RSV2/RSV3 bits (all 7 non-zero combinations).
+	let rsvVals: Array[U8, 7] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8]
+	i = 0
+	for i < rsvVals.Len() {
+		let w = MakeRawFrame(true, rsvVals[i], 0x1u8, false, Array[U8, 4].Zero(), b"ok")
+		t.Equal(t.AssertErr(DecodeFrameHeader(w.AsSlice(), 0, false, 1024)).kind, .Protocol)
+		i += 1
+	}
+
+	// 5. Reject 1-byte Close payload (masked & unmasked).
+	let close1B = MakeRawFrame(true, 0u8, 0x8u8, true, mk, [0x03u8].AsSlice())
+	t.Equal(t.AssertErr(DecodeFrame(close1B, true, 1024)).kind, .Protocol)
+	let dst1B: List[U8] = []
+	t.Equal(t.AssertErr(DecodeFrameInto(dst1B, close1B.AsSlice(), 0, true, 1024)).kind, .Protocol)
+
+	// 6. Reject invalid wire Close status codes: 0..999, 1004, 1005, 1006, 1015..2999, >= 5000.
+	let invalidCodes: Array[I64, 13] = [
+		0, 1, 999, 1004, 1005, 1006, 1015, 1016, 1100, 2000, 2999, 5000, 65535,
+	]
+	i = 0
+	for i < invalidCodes.Len() {
+		let code = invalidCodes[i]
+		t.Assert(!CloseCode.IsValidWireCode(code), "code " + code.ToString() + " should be invalid")
+		let body: Array[U8, 2] = [((code >> 8) & 0xFF) as U8, (code & 0xFF) as U8]
+		let w = MakeRawFrame(true, 0u8, 0x8u8, true, mk, body.AsSlice())
+		t.Equal(t.AssertErr(DecodeFrame(w, true, 1024)).kind, .Protocol)
+		let dst: List[U8] = []
+		t.Equal(t.AssertErr(DecodeFrameInto(dst, w.AsSlice(), 0, true, 1024)).kind, .Protocol)
+		t.Equal(t.AssertErr(BuildClosePayload(code, "")).kind, .InvalidInput)
+		i += 1
+	}
+
+	// 7. Accept all valid wire Close status codes.
+	let validCodes: Array[I64, 16] = [
+		1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 3999, 4000,
+		4999,
+	]
+	i = 0
+	for i < validCodes.Len() {
+		let code = validCodes[i]
+		t.Assert(CloseCode.IsValidWireCode(code), "code " + code.ToString() + " should be valid")
+		let body = t.AssertOk(BuildClosePayload(code, "ok"))
+		let w = MakeRawFrame(true, 0u8, 0x8u8, true, mk, body.AsSlice())
+		let dec = t.AssertSome(t.AssertOk(DecodeFrame(w, true, 1024)))
+		t.Equal(dec.0.opcode.ToByte(), Opcode.Close.ToByte())
+		i += 1
+	}
+}
+
+// --- Autobahn Sections 1 & 9: Masking Direction & Bomb DoS Pre-Allocation Defense ---
+
+@Test
+fun TestAutobahnSections1_9MaskingAndBombDosFailClosed(t: ^testing.Test) {
+	let mk = MakeTestMask(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8)
+
+	// 1. Server-side decoder (requireMasked=true) MUST reject unmasked client frames (Data & Control).
+	let unmaskedText = MakeRawFrame(true, 0u8, 0x1u8, false, Array[U8, 4].Zero(), b"hello")
+	let unmaskedPing = MakeRawFrame(true, 0u8, 0x9u8, false, Array[U8, 4].Zero(), b"p")
+	t.Equal(t.AssertErr(DecodeFrameHeader(unmaskedText.AsSlice(), 0, true, 1024)).kind, .Protocol)
+	t.Equal(t.AssertErr(DecodeFrame(unmaskedText, true, 1024)).kind, .Protocol)
+	t.Equal(t.AssertErr(DecodeFrameHeader(unmaskedPing.AsSlice(), 0, true, 1024)).kind, .Protocol)
+
+	// 2. Client-side decoder (requireMasked=false) MUST reject masked server frames (Data & Control).
+	let maskedText = MakeRawFrame(true, 0u8, 0x1u8, true, mk, b"hello")
+	let maskedPong = MakeRawFrame(true, 0u8, 0xAu8, true, mk, b"p")
+	t.Equal(t.AssertErr(DecodeFrameHeader(maskedText.AsSlice(), 0, false, 1024)).kind, .Protocol)
+	t.Equal(t.AssertErr(DecodeFrame(maskedText, false, 1024)).kind, .Protocol)
+	t.Equal(t.AssertErr(DecodeFrameHeader(maskedPong.AsSlice(), 0, false, 1024)).kind, .Protocol)
+
+	// 3. Bomb DoS: tiny 10-byte header declaring 1 GiB (0x40000000) 64-bit extended payload
+	//    MUST fail closed BEFORE allocating or waiting for mask key / payload!
+	let bomb1GiBMasked: List[U8] = [
+		0x82u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	// FIN=1 Binary, MASK=1, len7=127
+	// 1 GiB
+	t.Equal(t.AssertErr(DecodeFrameHeader(bomb1GiBMasked.AsSlice(), 0, true, 65_536)).kind, .LimitExceeded)
+	t.Equal(t.AssertErr(DecodeFrame(bomb1GiBMasked, true, 65_536)).kind, .LimitExceeded)
+	let dst: List[U8] = []
+	t.Equal(t.AssertErr(DecodeFrameInto(dst, bomb1GiBMasked.AsSlice(), 0, true, 65_536)).kind, .LimitExceeded)
+	t.Equal(dst.Len(), 0)
+	t.Equal(dst.Cap(), 0)
+
+	// Also unmasked 1 GiB header on client side.
+	let bomb1GiBUnmasked: List[U8] = [
+		0x82u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	t.Equal(t.AssertErr(DecodeFrameHeader(bomb1GiBUnmasked.AsSlice(), 0, false, 65_536)).kind, .LimitExceeded)
+
+	// 4. Invalid 64-bit length with MSB=1 MUST fail closed with .Protocol immediately on 10-byte header.
+	let msb1Bomb: List[U8] = [
+		0x82u8, 0xFFu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+	]
+	t.Equal(t.AssertErr(DecodeFrameHeader(msb1Bomb.AsSlice(), 0, true, 65_536)).kind, .Protocol)
+	t.Equal(t.AssertErr(DecodeFrame(msb1Bomb, true, 65_536)).kind, .Protocol)
+
+	// 5. Non-minimal 16-bit (126 encoding 125) and 64-bit (127 encoding 65535) MUST fail with .Protocol.
+	let nonMin16: List[U8] = [0x82u8, 0xFEu8, 0x00u8, 125u8]
+	t.Equal(t.AssertErr(DecodeFrameHeader(nonMin16.AsSlice(), 0, true, 65_536)).kind, .Protocol)
+	let nonMin64: List[U8] = [0x82u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8]
+	t.Equal(t.AssertErr(DecodeFrameHeader(nonMin64.AsSlice(), 0, true, 65_536)).kind, .Protocol)
+
+	// 6. Assembler.PreflightHeader fails closed on 2nd fragment header pushing total > maxMessageBytes.
+	var assembler = Assembler.WithMaxBytes(100)
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Binary, List[U8].WithCapacity(60)))))
+	let part1 = List[U8].WithCapacity(60)
+	var k: I64 = 0
+	for k < 60 {
+		part1.Push(0x41u8)
+		k += 1
+	}
+	assembler.Reset()
+	t.AssertNone(t.AssertOk(assembler.Feed(Frame.New(false, .Binary, part1))))
+	let bombContHdr = FrameHeader{
+		fin: true
+		opcode: .Continuation
+		masked: true
+		maskKey: mk
+		payloadOffset: 6
+		payloadLen: 41 // 60 + 41 = 101 > 100
+		totalLen: 47
+	}
+	t.Equal(t.AssertErr(assembler.PreflightHeader(bombContHdr)).kind, .LimitExceeded)
+}
+
+// --- RFC 6455 §4.2 Handshake Verifier Strict Matrix ---
+
+@Test
+fun TestAutobahnRfc6455HandshakeGoldenAndRejectionMatrix(t: ^testing.Test) {
+	// Golden RFC 6455 §4.2.2 vector
+	t.Equal(t.AssertOk(ComputeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==")), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+	// Invalid 16-byte Base64 keys rejected
+	let badKeys: Array[String, 6] = [
+		"", "short==", "dGhlIHNhbXBsZSBub25jZQ=", "dGhlIHNhbXBsZSBub25jZQ===",
+		"dGhlIHNhbXBsZSBub25jZR==", "@@@@IHNhbXBsZSBub25jZQ==",
+	]
+	// 23 chars
+	// 25 chars
+	// non-canonical trailing padding bits
+	// invalid Base64 chars
+	var ki: I64 = 0
+	for ki < badKeys.Len() {
+		t.Equal(t.AssertErr(ComputeAcceptKey(badKeys[ki])).kind, .InvalidInput)
+		ki += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS) {
+	fun ReadCloseCodeFromTcp(var tcp: net.TcpStream) -> I64 {
+		tcp.SetReadTimeout(time.Duration.FromMillis(2_000))
+		let buf: List[U8] = []
+		var rounds = 0
+		for rounds < 16 {
+			match tcp.Read(buf, 256) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					if let .Ok(.Some(pair)) = DecodeFrame(buf, false, 1024) {
+						let f = pair.0
+						if f.opcode == .Close && f.payload.Len() >= 2 {
+							return ((f.payload[0] as I64) << 8) | (f.payload[1] as I64)
+						}
+					}
+				}
+				.Err(_) => break
+			}
+			rounds += 1
+		}
+		-1
+	}
+
+	fun RunLiveServerWireRejectionCase(
+		t: ^testing.Test,
+		useReadMessageInto: Bool,
+		opts: AcceptOptions,
+		badWire: Slice[U8],
+		wantErrKind: WsErrorKind,
+		wantCloseCode: I64,
+		label: String,
+	) {
+		var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let port = listener.Port()
+		let srvErrCh = Channel[WsErrorKind].New(1)
+		let srvTask = spawn {
+			if let .Ok(tcp) = listener.Accept() {
+				if let .Ok(c0) = AcceptStreamWithOptions(tcp, opts) {
+					var c = c0
+					c.SetReadTimeoutMs(2_000)
+					if useReadMessageInto {
+						let dst: List[U8] = List[U8].WithCapacity(256)
+						match c.ReadMessageInto(dst) {
+							.Err(e) => {
+								_ = srvErrCh.TrySend(e.kind)
+							}
+							.Ok(_) => {}
+						}
+					} else {
+						match c.ReadEvent() {
+							.Err(e) => {
+								_ = srvErrCh.TrySend(e.kind)
+							}
+							.Ok(_) => {}
+						}
+					}
+					c.Shutdown()
+				}
+			}
+		}
+
+		var cli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)))
+		let hs = BuildClientHandshake("127.0.0.1", "/ws", "dGhlIHNhbXBsZSBub25jZQ==", "", [:])
+		_ = t.AssertOk(io.WriteAll[net.TcpStream](var cli, hs.Bytes()))
+		let headPair = t.AssertOk(ReadHttpHeadAndLeftover(cli, 4096))
+		_ = t.AssertOk(ValidateServerHandshake(headPair.0, "dGhlIHNhbXBsZSBub25jZQ=="))
+
+		// Send ONLY the crafted bad wire bytes (for bombs, only 10-byte header with NO payload!).
+		_ = t.AssertOk(io.WriteAll[net.TcpStream](var cli, badWire))
+
+		let gotCode = ReadCloseCodeFromTcp(var cli)
+		cli.Close()
+		_ = srvTask.Join()
+		listener.Close()
+
+		match srvErrCh.RecvTimeoutMs(1_000) {
+			.Ok(k) => t.Equal(k, wantErrKind, label + " err kind mismatch")
+			_ => t.Fail(label + ": server did not return error")
+		}
+		t.Equal(gotCode, wantCloseCode, label + " wire close code mismatch")
+	}
+
+	// Live socket Autobahn wire-close-code verification across BOTH ReadEvent and ReadMessageInto:
+	// - 1 GiB bomb (10-byte header only, no body!) -> LimitExceeded + Close 1009 (no OOM/hang!)
+	// - MSB=1 64-bit length -> Protocol + Close 1002
+	// - Control frame > 125B -> LimitExceeded + Close 1002 PROTOCOL_ERROR (RFC 6455 §5.5!)
+	// - Invalid UTF-8 in Text / Close reason -> Protocol + Close 1007 INVALID_PAYLOAD
+	// - Multi-fragment bomb -> LimitExceeded + Close 1009 on 2nd fragment header (no body sent!)
+	@Test
+	fun TestAutobahnLiveWireFailClosedCodesReadEventAndReadMessageInto(t: ^testing.Test) {
+		let mk = MakeTestMask(0x31u8, 0x41u8, 0x59u8, 0x26u8)
+		let limOpts = AcceptOptions{ maxFrameBytes: 1024; maxMessageBytes: 1024 }
+
+		// 1. 1 GiB bomb: ONLY 10-byte header sent (zero body bytes!).
+		let bomb1G: List[U8] = [0x82u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0x40u8, 0u8, 0u8, 0u8]
+		RunLiveServerWireRejectionCase(
+			t,
+			false,
+			limOpts,
+			bomb1G.AsSlice(),
+			.LimitExceeded,
+			CloseCode.MESSAGE_TOO_BIG,
+			"ReadEvent-1GiB-bomb",
+		)
+		RunLiveServerWireRejectionCase(
+			t,
+			true,
+			limOpts,
+			bomb1G.AsSlice(),
+			.LimitExceeded,
+			CloseCode.MESSAGE_TOO_BIG,
+			"ReadMessageInto-1GiB-bomb",
+		)
+
+		// 2. MSB=1 invalid 64-bit length: ONLY 10-byte header sent.
+		let msb1: List[U8] = [0x82u8, 0xFFu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8]
+		RunLiveServerWireRejectionCase(
+			t,
+			false,
+			limOpts,
+			msb1.AsSlice(),
+			.Protocol,
+			CloseCode.PROTOCOL_ERROR,
+			"ReadEvent-MSB1",
+		)
+		RunLiveServerWireRejectionCase(
+			t,
+			true,
+			limOpts,
+			msb1.AsSlice(),
+			.Protocol,
+			CloseCode.PROTOCOL_ERROR,
+			"ReadMessageInto-MSB1",
+		)
+
+		// 3. Control frame (Ping) with len7=126 (> 125B): MUST close with 1002 PROTOCOL_ERROR!
+		let bigPing: List[U8] = [0x89u8, 0xFEu8, 0x00u8, 126u8, mk[0], mk[1], mk[2], mk[3]]
+		RunLiveServerWireRejectionCase(
+			t,
+			false,
+			limOpts,
+			bigPing.AsSlice(),
+			.LimitExceeded,
+			CloseCode.PROTOCOL_ERROR,
+			"ReadEvent-Ping>125B",
+		)
+		RunLiveServerWireRejectionCase(
+			t,
+			true,
+			limOpts,
+			bigPing.AsSlice(),
+			.LimitExceeded,
+			CloseCode.PROTOCOL_ERROR,
+			"ReadMessageInto-Ping>125B",
+		)
+
+		// 4. Invalid UTF-8 (overlong 0xC0 0xAF) in Text -> Close 1007 INVALID_PAYLOAD.
+		let badUtf8Wire = MakeRawFrame(true, 0u8, 0x1u8, true, mk, [0xC0u8, 0xAFu8].AsSlice())
+		RunLiveServerWireRejectionCase(
+			t,
+			false,
+			limOpts,
+			badUtf8Wire.AsSlice(),
+			.Protocol,
+			CloseCode.INVALID_PAYLOAD,
+			"ReadEvent-BadUtf8",
+		)
+		RunLiveServerWireRejectionCase(
+			t,
+			true,
+			limOpts,
+			badUtf8Wire.AsSlice(),
+			.Protocol,
+			CloseCode.INVALID_PAYLOAD,
+			"ReadMessageInto-BadUtf8",
+		)
+
+		// 5. Multi-fragment bomb: frag1 = 600B valid + frag2 header declaring 600B (NO frag2 body sent!)
+		//    Total 1200B > maxMessageBytes 1024 -> MUST fail closed IMMEDIATELY on frag2 header!
+		let frag1Body = List[U8].WithCapacity(600)
+		var i: I64 = 0
+		for i < 600 {
+			frag1Body.Push(b'A')
+			i += 1
+		}
+		let fragBomb = MakeRawFrame(false, 0u8, 0x2u8, true, mk, frag1Body.AsSlice())
+		// Append ONLY 8-byte masked header of frag2 declaring 600B (0x0258), ZERO payload bytes!
+		fragBomb.Push(0x80u8) // FIN=1, Continuation
+		fragBomb.Push(0xFEu8) // MASK=1, len7=126
+		fragBomb.Push(0x02u8)
+		fragBomb.Push(0x58u8) // 600
+		fragBomb.Push(mk[0])
+		fragBomb.Push(mk[1])
+		fragBomb.Push(mk[2])
+		fragBomb.Push(mk[3])
+		RunLiveServerWireRejectionCase(
+			t,
+			false,
+			limOpts,
+			fragBomb.AsSlice(),
+			.LimitExceeded,
+			CloseCode.MESSAGE_TOO_BIG,
+			"ReadEvent-FragBombHeader",
+		)
+		RunLiveServerWireRejectionCase(
+			t,
+			true,
+			limOpts,
+			fragBomb.AsSlice(),
+			.LimitExceeded,
+			CloseCode.MESSAGE_TOO_BIG,
+			"ReadMessageInto-FragBombHeader",
+		)
+	}
+
+	// Single-port HTTP/HTTPS upgrade ergonomics: AcceptUpgradeWithOptions & AcceptUpgradeTls
+	// with pipelined client WebSocket frames in `leftover` + split multi-byte UTF-8 emoji!
+	@Test
+	fun TestSinglePortAcceptUpgradeWithOptionsAndTlsLeftover(t: ^testing.Test) {
+		let mk = MakeTestMask(0x55u8, 0xAAu8, 0x33u8, 0xCCu8)
+
+		// 1. Plain TCP AcceptUpgradeWithOptions with pipelined fragmented UTF-8 emoji in leftover.
+		var l1 = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let p1 = l1.Port()
+		let srv1 = spawn {
+			let tcp = match l1.Accept() {
+				.Ok(s) => s
+				.Err(e) => return "accept: " + e.ToString()
+			}
+			let headPair = match ReadHttpHeadAndLeftover(tcp, 4096) {
+				.Ok(p) => p
+				.Err(e) => return "head: " + e.ToString()
+			}
+			let req = match http.ParseRequest(headPair.0) {
+				.Ok(r) => r
+				.Err(e) => return "parse: " + e.ToString()
+			}
+			let opts = AcceptOptions{
+				subprotocol: "tram.v1"
+				headers: ["X-Upgrade-Path": "single-port"]
+				maxFrameBytes: 4096
+				maxMessageBytes: 8192
+			}
+			var conn = match AcceptUpgradeWithOptions(tcp, req, headPair.1, opts) {
+				.Ok(c) => c
+				.Err(e) => return "upgrade: " + e.ToString()
+			}
+			defer {
+				conn.Shutdown()
+			}
+			if conn.MaxMessageBytes() != 8192 {
+				return "bad maxMessageBytes"
+			}
+			match conn.ReadEvent() {
+				.Ok(.Text(msg)) => {
+					if msg != "😀-pipelined" {
+						return "bad text: " + msg
+					}
+					_ = conn.SendText("ack:" + msg)
+				}
+				.Ok(_) => return "expected text"
+				.Err(e) => return "read: " + e.ToString()
+			}
+			"ok"
+		}
+
+		var cli1 = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), p1)))
+		let req1 = BuildClientHandshake("127.0.0.1", "/ws", "dGhlIHNhbXBsZSBub25jZQ==", "tram.v1", [:])
+		let pipelined = List[U8].New()
+		pipelined.AppendSlice(req1.Bytes())
+		// Split 4-byte emoji (F0 9F 98 80) across two pipelined client frames!
+		pipelined.AppendSlice(MakeRawFrame(false, 0u8, 0x1u8, true, mk, [0xF0u8, 0x9Fu8].AsSlice()).AsSlice())
+		pipelined.AppendSlice(MakeRawFrame(
+			true,
+			0u8,
+			0x0u8,
+			true,
+			mk,
+			[0x98u8, 0x80u8, b'-', b'p', b'i', b'p', b'e', b'l', b'i', b'n', b'e', b'd'].AsSlice(),
+		).AsSlice())
+		_ = t.AssertOk(io.WriteAll[net.TcpStream](var cli1, pipelined.AsSlice()))
+
+		let respPair = t.AssertOk(ReadHttpHeadAndLeftover(cli1, 4096))
+		let hdrs = t.AssertOk(ValidateServerHandshake(respPair.0, "dGhlIHNhbXBsZSBub25jZQ=="))
+		t.Equal(hdrs.GetOr("sec-websocket-protocol", ""), "tram.v1")
+		t.Equal(hdrs.GetOr("x-upgrade-path", ""), "single-port")
+		var cliConn = Conn{
+			stream: .Some(cli1)
+			isClient: true
+			readBuf: respPair.1
+			readPos: 0
+			assembler: Assembler.New()
+			maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+			recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+			headers: hdrs
+			path: "/ws"
+			closed: false
+			closeSent: false
+			writeSem: NewConnWriteLock()
+			transport: .Some(Transport.Plain(cli1))
+			writeState: .Some(NewConnWriteState())
+		}
+		match t.AssertOk(cliConn.ReadEvent()) {
+			.Text(s) => t.Equal(s, "ack:😀-pipelined")
+			_ => t.Fail("expected ack text")
+		}
+		cliConn.Shutdown()
+		t.Equal(srv1.Join(), "ok")
+		l1.Close()
+
+		// 2. HTTPS -> WSS single-port AcceptUpgradeTls with pipelined frame in leftover.
+		var seed: Array[U8, 32] = Array.Zero()
+		seed[0] = 0x42u8
+		seed[1] = 0x99u8
+		seed[31] = 0x17u8
+		let certDer = BuildSelfSignedEd25519CertDerForAutobahn(seed)
+		let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
+		let srvTlsCfg = tls.ServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+		let cliTlsCfg = tls.Config{
+			serverName: "localhost"
+			alpn: []
+			customRoots: [cert]
+			insecureSkipVerify: false
+		}
+
+		var l2 = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let p2 = l2.Port()
+		let srv2 = spawn {
+			let tcp = match l2.Accept() {
+				.Ok(s) => s
+				.Err(e) => return "accept: " + e.ToString()
+			}
+			let ts = match tls.Stream.AcceptWith(tcp, srvTlsCfg) {
+				.Ok(s) => s
+				.Err(e) => return "tls accept: " + e.ToString()
+			}
+			var tr = Transport.Tls(ts)
+			let headPair = match ReadHttpHeadAndLeftoverTransport(var tr, 4096) {
+				.Ok(p) => p
+				.Err(e) => return "tls head: " + e.ToString()
+			}
+			let req = match http.ParseRequest(headPair.0) {
+				.Ok(r) => r
+				.Err(e) => return "tls parse: " + e.ToString()
+			}
+			let tsAfter = match tr {
+				.Tls(s) => s
+				_ => return "not tls"
+			}
+			var conn = match AcceptUpgradeTls(tsAfter, req, headPair.1) {
+				.Ok(c) => c
+				.Err(e) => return "upgrade tls: " + e.ToString()
+			}
+			defer {
+				conn.Shutdown()
+			}
+			match conn.ReadEvent() {
+				.Ok(.Text(msg)) => {
+					if msg != "wss-single-port-ok" {
+						return "bad wss msg: " + msg
+					}
+					_ = conn.SendText("wss-ack:" + msg)
+				}
+				.Ok(_) => return "expected wss text"
+				.Err(e) => return "wss read: " + e.ToString()
+			}
+			"ok"
+		}
+
+		let rawCli2 = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), p2)))
+		let tlsCli2 = t.AssertOk(tls.Stream.ConnectWith(rawCli2, cliTlsCfg))
+		var tr2 = Transport.Tls(tlsCli2)
+		let req2 = BuildClientHandshake("localhost", "/wss", "dGhlIHNhbXBsZSBub25jZQ==", "", [:])
+		let pipe2 = List[U8].New()
+		pipe2.AppendSlice(req2.Bytes())
+		pipe2.AppendSlice(MakeRawFrame(true, 0u8, 0x1u8, true, mk, b"wss-single-port-ok").AsSlice())
+		_ = t.AssertOk(tr2.WriteAll(pipe2.AsSlice()))
+		let resp2 = t.AssertOk(ReadHttpHeadAndLeftoverTransport(var tr2, 4096))
+		_ = t.AssertOk(ValidateServerHandshake(resp2.0, "dGhlIHNhbXBsZSBub25jZQ=="))
+		var cliConn2 = Conn{
+			stream: .None
+			isClient: true
+			readBuf: resp2.1
+			readPos: 0
+			assembler: Assembler.New()
+			maxFrameBytes: DEFAULT_MAX_PAYLOAD_BYTES
+			recvChunkBytes: DEFAULT_RECV_CHUNK_BYTES
+			headers: [:]
+			path: "/wss"
+			closed: false
+			closeSent: false
+			writeSem: NewConnWriteLock()
+			transport: .Some(tr2)
+			writeState: .Some(NewConnWriteState())
+		}
+		match t.AssertOk(cliConn2.ReadEvent()) {
+			.Text(s) => t.Equal(s, "wss-ack:wss-single-port-ok")
+			_ => t.Fail("expected wss ack")
+		}
+		cliConn2.Shutdown()
+		t.Equal(srv2.Join(), "ok")
+		l2.Close()
+	}
+
+	fun DerWrapAutobahn(tag: U8, body: Slice[U8]) -> List[U8] {
+		let n = body.Len()
+		let out = List[U8].WithCapacity(n + 5)
+		out.Push(tag)
+		if n < 128 {
+			out.Push(n as U8)
+		} else if n < 256 {
+			out.Push(0x81u8)
+			out.Push(n as U8)
+		} else {
+			out.Push(0x82u8)
+			out.Push(((n >> 8) & 0xFF) as U8)
+			out.Push((n & 0xFF) as U8)
+		}
+		out.AppendSlice(body)
+		out
+	}
+
+	fun BuildSelfSignedEd25519CertDerForAutobahn(seed: Array[U8, 32]) -> List[U8] {
+		let pubKey = crypto.Ed25519PublicKey(seed)
+		let ver = DerWrapAutobahn(0xA0u8, DerWrapAutobahn(0x02u8, b"\x02").AsSlice())
+		let serial = DerWrapAutobahn(0x02u8, b"\x01")
+		let edAlg = DerWrapAutobahn(0x30u8, DerWrapAutobahn(0x06u8, b"\x2b\x65\x70").AsSlice())
+		let cnAtv = List[U8].WithCapacity(24)
+		cnAtv.AppendSlice(DerWrapAutobahn(0x06u8, b"\x55\x04\x03").AsSlice())
+		cnAtv.AppendSlice(DerWrapAutobahn(0x0Cu8, b"localhost").AsSlice())
+		let name = DerWrapAutobahn(
+			0x30u8,
+			DerWrapAutobahn(0x31u8, DerWrapAutobahn(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice(),
+		)
+		let valBody = List[U8].WithCapacity(32)
+		valBody.AppendSlice(DerWrapAutobahn(0x17u8, b"200101000000Z").AsSlice())
+		valBody.AppendSlice(DerWrapAutobahn(0x17u8, b"350101000000Z").AsSlice())
+		let validity = DerWrapAutobahn(0x30u8, valBody.AsSlice())
+		let pkBits = List[U8].WithCapacity(33)
+		pkBits.Push(0u8)
+		pkBits.AppendSlice(pubKey.AsSlice())
+		let spkiBody = List[U8].WithCapacity(48)
+		spkiBody.AppendSlice(edAlg.AsSlice())
+		spkiBody.AppendSlice(DerWrapAutobahn(0x03u8, pkBits.AsSlice()).AsSlice())
+		let spki = DerWrapAutobahn(0x30u8, spkiBody.AsSlice())
+		let bcExtBody = List[U8].WithCapacity(24)
+		bcExtBody.AppendSlice(DerWrapAutobahn(0x06u8, b"\x55\x1d\x13").AsSlice())
+		bcExtBody.AppendSlice(DerWrapAutobahn(0x04u8, DerWrapAutobahn(0x30u8, DerWrapAutobahn(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice())
+		let bcExt = DerWrapAutobahn(0x30u8, bcExtBody.AsSlice())
+		let sanExtBody = List[U8].WithCapacity(32)
+		sanExtBody.AppendSlice(DerWrapAutobahn(0x06u8, b"\x55\x1d\x11").AsSlice())
+		sanExtBody.AppendSlice(DerWrapAutobahn(0x04u8, DerWrapAutobahn(0x30u8, DerWrapAutobahn(0x82u8, b"localhost").AsSlice()).AsSlice()).AsSlice())
+		let sanExt = DerWrapAutobahn(0x30u8, sanExtBody.AsSlice())
+		let extsList = List[U8].WithCapacity(64)
+		extsList.AppendSlice(bcExt.AsSlice())
+		extsList.AppendSlice(sanExt.AsSlice())
+		let exts = DerWrapAutobahn(0xA3u8, DerWrapAutobahn(0x30u8, extsList.AsSlice()).AsSlice())
+		let tbsBody = List[U8].WithCapacity(256)
+		tbsBody.AppendSlice(ver.AsSlice())
+		tbsBody.AppendSlice(serial.AsSlice())
+		tbsBody.AppendSlice(edAlg.AsSlice())
+		tbsBody.AppendSlice(name.AsSlice())
+		tbsBody.AppendSlice(validity.AsSlice())
+		tbsBody.AppendSlice(name.AsSlice())
+		tbsBody.AppendSlice(spki.AsSlice())
+		tbsBody.AppendSlice(exts.AsSlice())
+		let tbs = DerWrapAutobahn(0x30u8, tbsBody.AsSlice())
+		let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+		let sigBits = List[U8].WithCapacity(65)
+		sigBits.Push(0u8)
+		sigBits.AppendSlice(sig.AsSlice())
+		let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+		certBody.AppendSlice(tbs.AsSlice())
+		certBody.AppendSlice(edAlg.AsSlice())
+		certBody.AppendSlice(DerWrapAutobahn(0x03u8, sigBits.AsSlice()).AsSlice())
+		DerWrapAutobahn(0x30u8, certBody.AsSlice())
+	}
+
+	// 8-coroutine concurrent codec/loopback + SplitPlain full-duplex --race stress!
+	@Test
+	fun TestConcurrent8CoroutineLoopbackAndSplitPlainRaceStress(t: ^testing.Test) {
+		var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let port = listener.Port()
+		let nClients: I64 = 8
+		let msgsPerClient: I64 = 25
+		let srvDoneWg = sync.WaitGroup.New()
+
+		let acceptTask = spawn {
+			var accepted: I64 = 0
+			for accepted < nClients {
+				match listener.Accept() {
+					.Ok(tcp) => {
+						accepted += 1
+						srvDoneWg.Add(1)
+						_ = spawn {
+							if let .Ok(c0) = AcceptStream(tcp) {
+								var c = c0
+								let dst: List[U8] = List[U8].WithCapacity(1024)
+								for {
+									match c.ReadMessageInto(dst) {
+										.Ok(.Some(.Text)) => {
+											if let .Err(_) = c.SendText(BytesToString(dst)) {
+												break
+											}
+										}
+										.Ok(.Some(.Binary)) => {
+											if let .Err(_) = c.SendBinarySlice(dst.AsSlice()) {
+												break
+											}
+										}
+										_ => break
+									}
+								}
+								c.Shutdown()
+							}
+							srvDoneWg.Done()
+						}
+					}
+					.Err(_) => break
+				}
+			}
+		}
+
+		let wg = sync.WaitGroup.New()
+		let totalEchoed = box atomic.I64.New(0)
+		let url = "ws://127.0.0.1:" + port.ToString() + "/stress"
+		var ci: I64 = 0
+		for ci < nClients {
+			let id = ci
+			wg.Add(1)
+			_ = spawn {
+				if let .Ok(c0) = Connect(url) {
+					var reader = c0
+					if let .Ok(writer) = reader.SplitPlain() {
+						// Full-duplex concurrent writer coroutine + reader in this coroutine!
+						let wTask = spawn {
+							var k: I64 = 0
+							for k < msgsPerClient {
+								if k % 2 == 0 {
+									let msg = "c" + id.ToString() + "-😀-" + k.ToString()
+									if let .Err(_) = writer.SendText(msg) {
+										break
+									}
+								} else {
+									let bin: List[U8] = [id as U8, k as U8, 0xFEu8, 0xEDu8]
+									if let .Err(_) = writer.SendBinary(bin) {
+										break
+									}
+								}
+								k += 1
+							}
+						}
+						var got: I64 = 0
+						for got < msgsPerClient {
+							match reader.ReadEvent() {
+								.Ok(.Text(_)) => {
+									got += 1
+								}
+								.Ok(.Binary(_)) => {
+									got += 1
+								}
+								.Ok(.Ping(_)) => {}
+								.Ok(.Pong(_)) => {}
+								_ => break
+							}
+						}
+						_ = wTask.Join()
+						_ = (*totalEchoed).FetchAdd(got)
+						_ = writer.Close(CloseCode.NORMAL_CLOSURE, "done")
+					}
+					reader.Shutdown()
+				}
+				wg.Done()
+			}
+			ci += 1
+		}
+
+		wg.Wait()
+		_ = acceptTask.Join()
+		srvDoneWg.Wait()
+		listener.Close()
+		t.Equal((*totalEchoed).Load(), nClients * msgsPerClient)
+	}
+}

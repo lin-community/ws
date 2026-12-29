@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `ws` [Requires: `HAS_NET`]
 RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub enum Event { Text(String) Binary(List[U8]) Ping(List[U8]) Pong(List[U8]) Close(I64, String) }`
 - `pub struct Assembler { pub maxMessageBytes: I64 /* private fields */ }` — RFC 6455 §5.4 stateful message fragmentation assembler with interleaved control-frame support and UTF-8 validation.
@@ -21,12 +21,14 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun Assembler.WithMaxBytes(maxMessageBytes: I64) -> Assembler` — Creates an `Assembler` with a custom `maxMessageBytes` limit.
 - `pub fun Assembler.IsFragmented(self) -> Bool` — Returns `true` while a fragmented data message is currently mid-reassembly.
 - `pub fun Assembler.Reset(var self)` — Clears any partial fragmented message state.
+- `pub fun Assembler.PreflightHeader(self, hdr: FrameHeader) -> Result[Unit,WsError]` — Validates fragmentation state and `maxMessageBytes` against a parsed `FrameHeader`
 - `pub fun Assembler.Feed(var self, frame: Frame) -> Result[Option[Event],WsError]` — Feeds a decoded `Frame` into the fragmentation state machine:
-- `pub struct ConnectOptions { pub subprotocol: String pub rootCaPem: String pub serverName: String pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub headers: Map[String,String] }` — Configuration for `ConnectWithOptions`.
+- `pub struct ConnectOptions { pub subprotocol: String pub rootCaPem: String pub serverName: String pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub headers: Map[String,String] pub earlyDataHeader: String pub earlyData: List[U8] }` — Configuration for `ConnectWithOptions`.
+- `pub fun ConnectCustom(custom: WsCustomTransport, wsUrl: String, opts: ConnectOptions) -> Result[Conn,WsError]` — Performs the RFC 6455 client opening handshake over a pluggable `WsCustomTransport`
 - `pub fun ConnectWithOptions(wsUrl: String, opts: ConnectOptions) -> Result[Conn,WsError]` — Connects to a `ws://` or `wss://` URL using explicit `ConnectOptions`.
 - `pub fun ConnectWithHeaders(wsUrl: String, subprotocol: String, extraHeaders: Map[String,String]) -> Result[Conn,WsError]` — Connects to a `ws://` or `wss://` URL with optional `subprotocol` and `extraHeaders`, performing the RFC 6455 client handshake.
 - `pub fun Connect(wsUrl: String) -> Result[Conn,WsError]` — Connects to a `ws://host[:port][/path]` or `wss://host[:port][/path]` endpoint and performs the RFC 6455 opening handshake.
-- `pub struct Conn { pub isClient: Bool pub maxFrameBytes: I64 pub recvChunkBytes: I64 /* private fields */ }` — A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain` or `Tls`).
+- `pub struct Conn { pub isClient: Bool pub maxFrameBytes: I64 pub recvChunkBytes: I64 /* private fields */ }` — A live RFC 6455 WebSocket client or server connection backed by `Transport` (`Plain`, `Tls`, `Hijacked`, or `Custom`).
 - `pub struct ConnWriter { /* private fields */ }` — Independent write handle for a Plain TCP `Conn`, returned by `Conn.SplitPlain()`.
 - `pub fun ConnWriter.SendText(self, text: String) -> Result[Unit,WsError]` — Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
 - `pub fun ConnWriter.SendBinary(self, data: List[U8]) -> Result[Unit,WsError]` — Sends a `Binary` message (automatically masked when `self.isClient == true`).
@@ -35,11 +37,15 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun ConnWriter.Shutdown(self)` — Immediately closes the underlying TCP socket without sending a close frame, unblocking any concurrent reader.
 - `pub fun Conn.Headers(self) -> Map[String,String]` — Returns the negotiated HTTP handshake headers (server response headers for clients, client request headers for servers).
 - `pub fun Conn.Path(self) -> String` — Returns the HTTP request path negotiated during the opening handshake.
+- `pub fun Conn.EarlyData(self) -> List[U8]` — Returns the proxy 0-RTT early-data bytes extracted during the server opening handshake (empty if none).
 - `pub fun Conn.IsClosed(self) -> Bool` — Returns `true` if the connection has been closed.
 - `pub fun Conn.SplitPlain(self) -> Result[ConnWriter,WsError]` — Splits a Plain TCP connection into an independent reader (`Conn`) and writer (`ConnWriter`)
 - `pub fun Conn.SetReadTimeoutMs(var self, ms: I64)` — Sets the socket receive timeout in milliseconds (`0` disables). Applies to `ReadEvent`.
 - `pub fun Conn.SetWriteTimeoutMs(var self, ms: I64)` — Sets the socket send timeout in milliseconds (`0` disables). Applies to all `Send*`.
 - `pub fun Conn.WithRecvChunkBytes(self, chunkBytes: I64) -> Conn` — Returns a copy of this connection configured with `chunkBytes` socket receive size.
+- `pub fun Conn.SetMaxFrameBytes(var self, maxBytes: I64)` — Sets the maximum single-frame payload size in bytes (`< 0` disables the limit).
+- `pub fun Conn.SetMaxMessageBytes(var self, maxBytes: I64)` — Sets the maximum reassembled message size in bytes (`< 0` disables the limit).
+- `pub fun Conn.MaxMessageBytes(self) -> I64` — Returns the configured maximum reassembled message size in bytes.
 - `pub fun Conn.SendFrame(var self, frame: Frame) -> Result[Unit,WsError]` — Encodes and writes a raw `Frame` over the underlying transport without a `String` copy.
 - `pub fun Conn.SendPreEncoded(var self, rawFrame: Slice[U8]) -> Result[Unit,WsError]` — Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).
 - `pub fun Conn.SendPreEncodedBytes(var self, rawFrame: List[U8]) -> Result[Unit,WsError]` — Zero-copy on both `ws://` and `wss://` (`Transport.WriteBytes`) for owned pre-encoded server frames.
@@ -52,6 +58,8 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun Conn.Close(var self, code: I64, reason: String) -> Result[Unit,WsError]` — Initiates or completes a clean RFC 6455 close handshake with `code` and `reason`, then closes the socket.
 - `pub fun Conn.Shutdown(var self)` — Immediately closes the underlying transport without sending a close frame.
 - `pub fun Conn.ReadEvent(var self) -> Result[Event,WsError]` — Reads the next reassembled `Event` from the WebSocket connection:
+- `pub fun Conn.ReadFrameInto(var self, dst: List[U8]) -> Result[FrameMeta,WsError]` — Reads the next single raw RFC 6455 frame, clearing `dst` and writing the unmasked payload
+- `pub fun Conn.ReadMessageInto(var self, dst: List[U8]) -> Result[Option[Opcode],WsError]` — Reads the next complete reassembled `Text` or `Binary` message directly into `dst`,
 - `pub enum WsErrorKind { InvalidInput Protocol LimitExceeded Timeout Closed Tls Io }` — Error category returned by fallible `ws` APIs.
 - `pub fun WsErrorKind.Eq(self, other: WsErrorKind) -> Bool` — Returns `true` when both error kinds are identical.
 - `pub fun WsErrorKind.ToString(self) -> String` — Returns a stable snake_case label for this error kind.
@@ -89,8 +97,14 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun ComputeAcceptKey(clientKey: String) -> Result[String,WsError]` — Validates a 16-byte Base64 `Sec-WebSocket-Key` and computes the RFC 6455 §4.2.2 `Sec-WebSocket-Accept` value.
 - `pub fun GenerateClientKey(var rng: rand.Rng) -> String` — Generates a random 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key` from `rng`.
 - `pub fun GenerateClientKeySecure() -> Result[String,WsError]` — Generates a cryptographically secure 16-byte Base64-encoded RFC 6455 `Sec-WebSocket-Key`
+- `pub const DEFAULT_EARLY_DATA_HEADER: String` — Default HTTP header name used to carry proxy 0-RTT early-data payloads.
+- `pub fun EncodeEarlyData(data: Slice[U8]) -> String` — Encodes raw proxy 0-RTT early-data bytes using unpadded URL-safe Base64 (RFC 4648).
+- `pub fun DecodeEarlyData(headerVal: String) -> Result[List[U8],WsError]` — Decodes an unpadded URL-safe Base64 proxy 0-RTT early-data header value into raw bytes.
+- `pub fun BuildClientHandshakeWithEarlyData(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String,String], earlyDataHeader: String, earlyData: Slice[U8]) -> String` — Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request with optional
 - `pub fun BuildClientHandshake(host: String, path: String, key: String, subprotocol: String, extraHeaders: Map[String,String]) -> String` — Formats an RFC 6455 §4.1 client opening HTTP/1.1 `GET` handshake request.
 - `pub fun ValidateServerHandshake(rawHttpResp: String, expectedKey: String) -> Result[Map[String,String],WsError]` — Validates an RFC 6455 §4.1 server `101 Switching Protocols` response against `expectedKey`,
+- `pub fun ExtractEarlyData(req: http.Request, headerName: String, subprotocol: String) -> Result[List[U8],WsError]` — Extracts and base64url-decodes proxy 0-RTT early-data from `headerName` on an incoming HTTP upgrade request.
+- `pub fun UpgradeRequestWithHeaders(req: http.Request, subprotocol: String, extraHeaders: Map[String,String]) -> Result[String,WsError]` — Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
 - `pub fun UpgradeRequestWithProtocol(req: http.Request, subprotocol: String) -> Result[String,WsError]` — Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and builds the raw `101 Switching Protocols` response
 - `pub fun UpgradeRequest(req: http.Request) -> Result[String,WsError]` — Validates an incoming `std.http.Request` per RFC 6455 §4.2.1 and returns the raw `HTTP/1.1 101 Switching Protocols` response.
 - `pub struct WsUrl { pub scheme: String pub host: String pub port: I64 pub path: String pub hostHeader: String }` — Parsed WebSocket endpoint URL (`ws://` or `wss://`).
@@ -102,14 +116,25 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun MaskSlice(src: List[U8], start: I64, count: I64, maskKey: Array[U8,4]) -> List[U8]` — Returns `src[start..start+count]` XOR-masked with `maskKey` as a new list.
 - `pub fun ApplyMask(payload: List[U8], maskKey: Array[U8,4]) -> List[U8]` — Applies the symmetric RFC 6455 §5.3 32-bit XOR masking transformation (`payload[i] ^ maskKey[i % 4]`).
 - `pub fun GenerateMaskKeySecure() -> Result[Array[U8,4],WsError]` [HAS_THREADS] — Generates a cryptographically secure 4-byte RFC 6455 §5.3 WebSocket masking key from the OS CSPRNG.
+- `pub struct AcceptOptions { pub subprotocol: String pub headers: Map[String,String] pub earlyDataHeader: String pub maxFrameBytes: I64 pub maxMessageBytes: I64 }` — Configuration for server-side WebSocket upgrades (`Accept*WithOptions`).
+- `pub fun AcceptHijackedWithOptions(conn: http.Conn, req: http.Request, leftover: List[U8], opts: AcceptOptions) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
 - `pub fun AcceptHijackedWithProtocol(conn: http.Conn, req: http.Request, leftover: List[U8], subprotocol: String) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
 - `pub fun AcceptHijacked(conn: http.Conn, req: http.Request, leftover: List[U8]) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on a `std.http.Conn` transferred out of
+- `pub fun AcceptUpgradeWithOptions(conn: net.TcpStream, req: http.Request, leftover: List[U8], opts: AcceptOptions) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on an accepted plain `TcpStream` whose HTTP request head
 - `pub fun AcceptUpgrade(conn: net.TcpStream, req: http.Request, leftover: List[U8]) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on an accepted `stream` whose HTTP request head was
+- `pub fun AcceptUpgradeTlsWithOptions(conn: tls.Stream[net.TcpStream], req: http.Request, leftover: List[U8], opts: AcceptOptions) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on an already-handshaked `tls.Stream[net.TcpStream]`
+- `pub fun AcceptUpgradeTls(conn: tls.Stream[net.TcpStream], req: http.Request, leftover: List[U8]) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on an already-handshaked `tls.Stream[net.TcpStream]`
+- `pub fun AcceptUpgradeCustom(custom: WsCustomTransport, req: http.Request, leftover: List[U8], opts: AcceptOptions) -> Result[Conn,WsError]` — Completes the RFC 6455 server handshake on a pluggable `WsCustomTransport` whose HTTP
+- `pub fun AcceptStreamWithOptions(conn: net.TcpStream, opts: AcceptOptions) -> Result[Conn,WsError]` — Upgrades an accepted plain `std.net.TcpStream` with explicit `AcceptOptions` (extra response headers / early-data).
 - `pub fun AcceptStream(conn: net.TcpStream) -> Result[Conn,WsError]` — Upgrades an accepted plain `std.net.TcpStream` by reading the client's HTTP request, verifying RFC 6455 headers, and sending `101 Switching Protocols`.
-- `pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.TlsServerConfig) -> Result[Conn,WsError]` — Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
-- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) Hijacked(http.Conn) }` — Underlying byte transport for a WebSocket connection.
+- `pub fun AcceptStreamTlsWithOptions(conn: net.TcpStream, serverConfig: tls.ServerConfig, opts: AcceptOptions) -> Result[Conn,WsError]` — Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
+- `pub fun AcceptStreamTls(conn: net.TcpStream, serverConfig: tls.ServerConfig) -> Result[Conn,WsError]` — Performs a `std.tls` TLS 1.3 server handshake on an accepted `std.net.TcpStream`, then completes the
+- `pub fun AcceptCustomWithOptions(custom: WsCustomTransport, opts: AcceptOptions) -> Result[Conn,WsError]` — Accepts a WebSocket HTTP upgrade over a pluggable `WsCustomTransport` with explicit `AcceptOptions`.
+- `pub fun AcceptCustom(custom: WsCustomTransport) -> Result[Conn,WsError]` — Accepts a WebSocket HTTP upgrade over a pluggable `WsCustomTransport`.
+- `pub struct WsCustomTransport { pub readInto: Func(List[U8],I64)->Result[I64,io.IoError] pub writeAll: Func(Slice[U8])->Result[Unit,io.IoError] pub setReadTimeoutMs: Func(I64)->Unit pub close: Func()->Unit }` — Pluggable byte stream adapter for custom WebSocket transports
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.Stream[net.TcpStream]) Hijacked(http.Conn) Custom(WsCustomTransport) }` — Underlying byte transport for a WebSocket connection.
 - `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Reads up to `max` bytes, appending directly into `buf` (zero-copy receive path).
-- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.TlsStream`, or `std.http.Conn`.
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes in zero-copy `Slice[U8]` form across plain TCP, `std.tls.Stream`, or `std.http.Conn`.
 - `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,io.IoError]` — Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers.
 - `pub fun Transport.WriteString(var self, text: String) -> Result[Unit,io.IoError]` — Zero-copy `io.WriteAll` send path for `String` wire frames.
 - `pub fun Transport.SetReadTimeoutMs(var self, ms: I64)` — Sets the receive timeout in milliseconds (`0` disables).
@@ -118,6 +143,7 @@ RFC 6455 §5.4 fragmentation reassembly (`Assembler`) and `Event`.
 - `pub fun Transport.Close(var self)` — Closes the underlying transport (idempotent for plain TCP, TLS `close_notify`, and hijacked HTTP conn).
 - `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport is directly TLS-backed (`Transport.Tls`).
 - `pub fun Transport.IsHijacked(self) -> Bool` — Returns `true` when this transport wraps a hijacked `std.http.Conn`.
+- `pub fun Transport.IsCustom(self) -> Bool` — Returns `true` when this transport wraps a pluggable `WsCustomTransport`.
 - `pub const WS_GUID: String` — RFC 6455 §4.2.2 globally unique identifier concatenated with `Sec-WebSocket-Key`.
 - `pub const ERR_READ_TIMEOUT: String` — Error returned by `Conn.ReadEvent` when the underlying socket read times out.
 - `pub const DEFAULT_MAX_PAYLOAD_BYTES: I64` — Default maximum frame / reassembled message payload size (16 MiB).

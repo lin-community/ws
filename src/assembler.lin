@@ -54,6 +54,31 @@ def Assembler {
 		self.buffer.Clear()
 	}
 
+	/// Validates fragmentation state and `maxMessageBytes` against a parsed `FrameHeader`
+	/// BEFORE reading or allocating any payload bytes (fail-closed bomb defense).
+	pub fun PreflightHeader(self, hdr: FrameHeader) -> Unit ! WsError {
+		if hdr.opcode.IsControl() {
+			return .Ok(.())
+		}
+		if hdr.opcode.IsData() {
+			if self.inProgress {
+				return .Err(WsError.New(.Protocol, "ws: unexpected new data frame while fragmented message is incomplete"))
+			}
+			if self.maxMessageBytes >= 0 && hdr.payloadLen > self.maxMessageBytes {
+				return .Err(WsError.New(.LimitExceeded, "ws: message payload exceeds maxMessageBytes limit"))
+			}
+			return .Ok(.())
+		}
+		// Opcode.Continuation
+		if !self.inProgress {
+			return .Err(WsError.New(.Protocol, "ws: unexpected Continuation frame without active fragmented message"))
+		}
+		if self.maxMessageBytes >= 0 && hdr.payloadLen > self.maxMessageBytes - self.buffer.Len() {
+			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
+		}
+		.Ok(.())
+	}
+
 	/// Feeds a decoded `Frame` into the fragmentation state machine:
 	/// - Control frames (`Ping`, `Pong`, `Close`) are validated and emitted immediately even mid-fragmentation.
 	/// - Initial/continuation fragments return `.Ok(.None)` until the final `fin == true` frame completes the message.
@@ -109,7 +134,7 @@ def Assembler {
 		if !self.inProgress {
 			return .Err(WsError.New(.Protocol, "ws: unexpected Continuation frame without active fragmented message"))
 		}
-		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+		if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes - self.buffer.Len() {
 			self.Reset()
 			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}
@@ -180,7 +205,7 @@ def Assembler {
 		if !self.inProgress {
 			return .Err(WsError.New(.Protocol, "ws: unexpected Continuation frame without active fragmented message"))
 		}
-		if self.maxMessageBytes >= 0 && self.buffer.Len() + frame.payload.Len() > self.maxMessageBytes {
+		if self.maxMessageBytes >= 0 && frame.payload.Len() > self.maxMessageBytes - self.buffer.Len() {
 			self.Reset()
 			return .Err(WsError.New(.LimitExceeded, "ws: reassembled fragmented message exceeds maxMessageBytes limit"))
 		}

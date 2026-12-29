@@ -7,7 +7,7 @@
 ## 特性
 
 - **零依赖纯 Lin**：要求 **Lin `>=0.22.0`**，零外部依赖（`[pure]`）。`wss://` 直接委托官方 `std.tls`，PEM / X.509 根证书解析委托 `std.crypto`，SHA-1（`Sha1Bytes`、`Sha1Hex`）与 `Sec-WebSocket-Accept`（`ComputeAcceptKey`）为纯 Lin 实现。
-- **RFC 6455 打开握手**：提供客户端密钥生成（确定性/自定义 RNG 辅助 `GenerateClientKey` 与操作系统 CSPRNG 的 `GenerateClientKeySecure`）、HTTP/1.1 升级请求构造（`BuildClientHandshake`）、服务端 `101 Switching Protocols` 响应校验（`ValidateServerHandshake`）以及 `std.http.Request` 服务端升级接口（`UpgradeRequest`、`UpgradeRequestWithProtocol`、`AcceptUpgrade`、`AcceptHijacked`、`AcceptHijackedWithProtocol`、`AcceptStreamTls`）。
+- **RFC 6455 打开握手**：提供客户端密钥生成（确定性/自定义 RNG 辅助 `GenerateClientKey` 与操作系统 CSPRNG 的 `GenerateClientKeySecure`）、HTTP/1.1 升级请求构造（`BuildClientHandshake`）、服务端 `101 Switching Protocols` 响应校验（`ValidateServerHandshake`）以及 `std.http.Request` 服务端升级接口（`UpgradeRequest`、`UpgradeRequestWithProtocol`、`AcceptUpgrade`、`AcceptUpgradeWithOptions`、`AcceptUpgradeTls`、`AcceptUpgradeTlsWithOptions`、`AcceptHijacked`、`AcceptHijackedWithProtocol`、`AcceptStreamTls`）。
 - **结构化错误（`WsError` / `WsErrorKind`）**：所有可失败公共 API 统一返回 `! WsError`（含 `kind: WsErrorKind`：`.InvalidInput` / `.Protocol` / `.LimitExceeded` / `.Timeout` / `.Closed` / `.Tls` / `.Io` 与 `message: String`，实现 `Eq` 与 `ToString`；相对 `0.4.x` 的 `! String` 为破坏性变更）。
 - **SIMD 加速 Mask XOR**：`MaskSliceInto` / `MaskInto` / `MaskSlice` 与原地 `MaskInPlace` 使用 `core.simd.{U8x32, U8x16}`，经 `core.cpu.Has(...)` 动态门控（x86_64 AVX2 32B、ARM64 ASIMD/NEON 与 x86_64 SSE4.2 的 4×16B 展开），搭配 8B/4B 非对齐字 XOR 尾部、减法形式边界检查与安全标量回退（`MaskSliceIntoScalar`）。仅 `src/mask.lin` 内含窄作用域、严格边界检查的 `fixed` + `unsafe` 块用于 `U8x32`/`U8x16.{Load, Store}`（零 FFI、零 `unsafe` 公共 API）。
 - **流式帧编解码与单拷贝帧头**：提供 `EncodeFrame`、零分配 `DecodeFrameHeader` / `DecodeFrameInto`（复用满容量 `dst` 时 `0 B/op`、`0 allocs/op`）、单拷贝帧头以及向后兼容的 `DecodeFrame` / `DecodeFrameAt`；支持 7-bit / 16-bit（`126`）/ 64-bit（`127`）载荷长度，严格执行 RFC 6455 协议校验（RSV1..3 位、最短长度编码、掩码方向、控制帧不变量与 `CloseCode` 合法性）。
@@ -22,14 +22,14 @@
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.5.2"
+"lin-community/ws" = "0.5.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.5.2` 为 **0 依赖**包，已迁移 `std.tls`/`std.http`/`std.net`/`std.rand` 至 Lin `0.22` API，最低要求 **Lin `>=0.22.0`**。
+`ws@0.5.3` 为 **0 依赖**包，最低要求 **Lin `>=0.22.0`**；新增 Autobahn RFC 6455 帧头预检防炸弹 DoS 加固（`Assembler.PreflightHeader`、`Conn.SetMaxFrameBytes` / `SetMaxMessageBytes` / `MaxMessageBytes`、`AcceptOptions.{maxFrameBytes, maxMessageBytes}`），修复超大控制帧按 RFC 6455 §5.5 返回 Close `1002`，并新增单端口升级接口 `AcceptUpgradeWithOptions` / `AcceptUpgradeTls`。
 
 ## 快速上手
 

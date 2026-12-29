@@ -7,7 +7,7 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 ## Features
 
 - **Zero dependencies, Pure Lin**: Requires **Lin `>=0.22.0`** with zero external packages (`[pure]`). TLS 1.3 `wss://` delegates directly to `std.tls`, certificate/PEM parsing delegates to `std.crypto`, and SHA-1 (`Sha1Bytes`, `Sha1Hex`) + `Sec-WebSocket-Accept` (`ComputeAcceptKey`) are implemented in pure Lin.
-- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`, `AcceptHijacked`, `AcceptHijackedWithProtocol`, `AcceptStreamTls`).
+- **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`, `AcceptUpgradeWithOptions`, `AcceptUpgradeTls`, `AcceptUpgradeTlsWithOptions`, `AcceptHijacked`, `AcceptHijackedWithProtocol`, `AcceptStreamTls`).
 - **Structured Error Handling (`WsError` / `WsErrorKind`)**: All fallible public APIs return typed `! WsError` with `kind: WsErrorKind` (`.InvalidInput`, `.Protocol`, `.LimitExceeded`, `.Timeout`, `.Closed`, `.Tls`, `.Io`) and `message: String`, implementing `Eq` and `ToString` (breaking change from `0.4.x` `! String`).
 - **SIMD-Accelerated Mask XOR**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `core.simd.{U8x32, U8x16}` gated by `core.cpu.Has(...)` (AVX2 32B on x86_64, 4×16B unrolled ASIMD/NEON on ARM64 and SSE4.2 on x86_64) with 8B/4B unaligned word XOR tails, subtraction-form bounds checks, and a safe scalar fallback (`MaskSliceIntoScalar`). Only `src/mask.lin` uses a narrow, bounds-checked `fixed` + `unsafe` block exclusively for `U8x32`/`U8x16.{Load, Store}` (zero FFI, zero `unsafe` public API).
 - **Streaming Wire Frame Codec**: `EncodeFrame`, zero-alloc `DecodeFrameHeader` / `DecodeFrameInto`, single-copy frame headers, and backward-compatible `DecodeFrame` / `DecodeFrameAt` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
@@ -22,14 +22,14 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.5.2"
+"lin-community/ws" = "0.5.3"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.5.2` has **0 dependencies**, migrates `std.tls`/`std.http`/`std.net`/`std.rand` to Lin `0.22` APIs, and requires **Lin `>=0.22.0`**.
+`ws@0.5.3` has **0 dependencies**, requires **Lin `>=0.22.0`**, adds Autobahn RFC 6455 pre-allocation header pre-flight DoS hardening (`Assembler.PreflightHeader`, `Conn.SetMaxFrameBytes` / `SetMaxMessageBytes` / `MaxMessageBytes`, `AcceptOptions.{maxFrameBytes, maxMessageBytes}`), fixes RFC 6455 §5.5 Close `1002` on oversized control frames, and adds single-port `AcceptUpgradeWithOptions` / `AcceptUpgradeTls` helpers.
 
 ## Usage
 

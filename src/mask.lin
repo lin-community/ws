@@ -53,6 +53,7 @@ fun HasSimd128() -> Bool {
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@NoGC
 	@Inline
+	// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid, pinned, and `start % 4 == 0`.
 	unsafe fun MaskTailPtr(dp: *U8, sp: *U8, start: I64, n: I64, maskKey: Array[U8, 4]) {
 		// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid, pinned, and `start % 4 == 0`.
 		unsafe {
@@ -82,6 +83,7 @@ fun HasSimd128() -> Bool {
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
 	@NoGC
 	@Inline
+	// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid and pinned.
 	unsafe fun MaskTailPtr(dp: *U8, sp: *U8, start: I64, n: I64, maskKey: Array[U8, 4]) {
 		// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid and pinned.
 		unsafe {
