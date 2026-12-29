@@ -83,10 +83,10 @@ fun ValidateRawServerFrame(rawFrame: Slice[U8]) -> Unit ! WsError {
 }
 
 @When(BuildTarget.HAS_THREADS)
-type ConnWriteLock = Channel[Bool]
+alias ConnWriteLock = Channel[Bool]
 
 @When(!BuildTarget.HAS_THREADS)
-type ConnWriteLock = Bool
+alias ConnWriteLock = Bool
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun NewConnWriteLock() -> ConnWriteLock {

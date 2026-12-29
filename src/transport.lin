@@ -21,7 +21,7 @@ pub struct WsCustomTransport {
 /// Underlying byte transport for a WebSocket connection.
 pub enum Transport {
 	Plain(net.TcpStream)
-	Tls(tls.Stream)
+	Tls(tls.Stream[net.TcpStream])
 	Hijacked(http.Conn)
 	Custom(WsCustomTransport)
 }
