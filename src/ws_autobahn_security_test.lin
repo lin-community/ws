@@ -1024,4 +1024,228 @@ fun TestAutobahnRfc6455HandshakeGoldenAndRejectionMatrix(t: ^testing.Test) {
 		listener.Close()
 		t.Equal((*totalEchoed).Load(), nClients * msgsPerClient)
 	}
+
+	@Test
+	fun TestWriteVectoredLargePayloadAndMultiBatchPreEncoded(t: ^testing.Test) {
+		var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let port = listener.Port()
+
+		let srvTask = spawn {
+			let tcp = t.AssertOk(listener.Accept())
+			var srv = t.AssertOk(AcceptStream(tcp))
+			defer {
+				srv.Shutdown()
+			}
+
+			// 1. Echo 64 KiB binary via zero-copy WriteAllVectored server frame
+			let buf = List[U8].WithCapacity(65536)
+			match t.AssertOk(srv.ReadMessageInto(buf)) {
+				.Some(.Binary) => {
+					t.Equal(buf.Len(), 65536)
+					t.AssertOk(srv.SendBinarySlice(buf.AsSlice()))
+				}
+				_ => t.Fail("expected 64 KiB binary message")
+			}
+
+			// 2. Echo valid UTF-8 text via SendTextSlice + reject invalid UTF-8
+			match t.AssertOk(srv.ReadMessageInto(buf)) {
+				.Some(.Text) => {
+					t.AssertOk(srv.SendTextSlice(buf.AsSlice()))
+				}
+				_ => t.Fail("expected text message")
+			}
+			let badUtf8: List[U8] = [0xFFu8, 0xFEu8]
+			match srv.SendTextSlice(badUtf8.AsSlice()) {
+				.Err(e) => t.Equal(e.kind, WsErrorKind.InvalidInput)
+				.Ok(_) => t.Fail("SendTextSlice must reject invalid UTF-8")
+			}
+
+			// 3. SendPreEncodedBatch with 20 frames (> 16 iovec chunk size) exercising multi-batch writev
+			let batch: List[List[U8]] = []
+			var bi: I64 = 0
+			for bi < 20 {
+				let frameBuf: List[U8] = []
+				let msg = "batch-" + bi.ToString()
+				t.AssertOk(EncodeServerFrameInto(frameBuf, .Text, msg.Bytes()))
+				batch.Push(frameBuf)
+				bi += 1
+			}
+			t.AssertOk(srv.SendPreEncodedBatch(batch.AsSlice()))
+		}
+
+		let url = "ws://127.0.0.1:" + port.ToString() + "/vectored"
+		var cli = t.AssertOk(Connect(url))
+		defer {
+			cli.Shutdown()
+			listener.Close()
+		}
+
+		// Send 64 KiB binary
+		let big = List[U8].WithCapacity(65536)
+		var i: I64 = 0
+		for i < 65536 {
+			big.Push((i * 31 + 7 & 0xFF) as U8)
+			i += 1
+		}
+		t.AssertOk(cli.SendBinarySlice(big.AsSlice()))
+		let recv = List[U8].WithCapacity(65536)
+		match t.AssertOk(cli.ReadMessageInto(recv)) {
+			.Some(.Binary) => {
+				t.Equal(recv.Len(), 65536)
+				t.Equal(recv[0], big[0])
+				t.Equal(recv[32767], big[32767])
+				t.Equal(recv[65535], big[65535])
+			}
+			_ => t.Fail("expected 64 KiB binary echo")
+		}
+
+		// Send 200B text (exercises SIMD UTF-8 + ReadEvent fast path)
+		let textMsg = "Hello SIMD UTF-8! ".Repeat(10) + "你好世界🚀"
+		t.AssertOk(cli.SendTextSlice(textMsg.Bytes()))
+		match t.AssertOk(cli.ReadEvent()) {
+			.Text(got) => t.Equal(got, textMsg)
+			_ => t.Fail("expected text echo")
+		}
+
+		// Receive all 20 batched frames in exact order
+		var bi: I64 = 0
+		for bi < 20 {
+			match t.AssertOk(cli.ReadEvent()) {
+				.Text(got) => t.Equal(got, "batch-" + bi.ToString())
+				_ => t.Fail("expected batch frame " + bi.ToString())
+			}
+			bi += 1
+		}
+		_ = srvTask.Join()
+	}
+}
+
+@Test
+fun TestSimdMaskUnrollBoundaries0To260(t: ^testing.Test) {
+	let key = MakeTestMask(0xA5u8, 0x5Au8, 0x3Cu8, 0xC3u8)
+	var n: I64 = 0
+	for n <= 260 {
+		let src = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			src.Push((i * 17 + 3 & 0xFF) as U8)
+			i += 1
+		}
+		let expect = List[U8].WithCapacity(n)
+		MaskSliceIntoScalar(expect, src.AsSlice(), key)
+
+		let gotSimd = List[U8].WithCapacity(n)
+		MaskSliceInto(gotSimd, src.AsSlice(), key)
+		t.Equal(gotSimd.Len(), n)
+
+		let gotInPlace = List[U8].WithCapacity(n)
+		gotInPlace.AppendSlice(src.AsSlice())
+		MaskInPlace(gotInPlace, 0, n, key)
+		t.Equal(gotInPlace.Len(), n)
+
+		i = 0
+		for i < n {
+			t.Equal(gotSimd[i], expect[i])
+			t.Equal(gotInPlace[i], expect[i])
+			i += 1
+		}
+		n += 1
+	}
+}
+
+@Test
+fun TestSimdUtf8BoundaryLengthsAndMalformedOffsets(t: ^testing.Test) {
+	// Test all critical SIMD (64B, 16B) and SWAR (8B) boundary lengths
+	let lengths: List[I64] = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256]
+	for n in lengths {
+		let ascii = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			ascii.Push(b'a')
+			i += 1
+		}
+		t.Assert(IsValidUtf8(ascii), "valid ASCII len=" + n.ToString())
+		if n > 0 {
+			// Inject invalid byte at start, middle, and last position
+			let badOffsets: List[I64] = [0, n / 2, n - 1]
+			for pos in badOffsets {
+				let bad = List[U8].WithCapacity(n)
+				bad.AppendSlice(ascii.AsSlice())
+				bad[pos] = 0x80u8
+				t.Assert(!IsValidUtf8(bad), "lone continuation rejected len=" + n.ToString() + " pos=" + pos.ToString())
+			}
+		}
+	}
+
+	// Surrogate (ED A0 80), overlong (C0 AF, E0 80 AF), >U+10FFFF (F4 90 80 80) after 64B ASCII prefix
+	let badSeqs: List[List[U8]] = [
+		[0xC0u8, 0xAFu8], [0xE0u8, 0x80u8, 0xAFu8], [0xEDu8, 0xA0u8, 0x80u8],
+		[0xF4u8, 0x90u8, 0x80u8, 0x80u8], [0xE4u8, 0xBDu8],
+	]
+	// truncated 3-byte at end of 64B+ buffer
+	for seq in badSeqs {
+		let buf = List[U8].WithCapacity(70)
+		var k: I64 = 0
+		for k < 64 {
+			buf.Push(b'x')
+			k += 1
+		}
+		buf.AppendSlice(seq.AsSlice())
+		t.Assert(!IsValidUtf8(buf), "malformed UTF-8 after 64B SIMD prefix must fail closed")
+	}
+
+	// Valid multi-byte UTF-8 straddling 16B and 64B SIMD boundaries
+	let straddle = List[U8].WithCapacity(140)
+	var k: I64 = 0
+	for k < 63 {
+		straddle.Push(b'A')
+		k += 1
+	}
+	straddle.AppendSlice("🚀你好é".Bytes())
+	k = 0
+	for k < 64 {
+		straddle.Push(b'Z')
+		k += 1
+	}
+	t.Assert(IsValidUtf8(straddle), "valid multi-byte straddling 64B boundary")
+}
+
+@Test
+fun TestWriteFrameIntoFailClosedControlFrames(t: ^testing.Test) {
+	let key = MakeTestMask(0x11u8, 0x22u8, 0x33u8, 0x44u8)
+	let wire = List[U8].WithCapacity(256)
+
+	// Valid masked write + DecodeFrameInto zero-alloc round-trip
+	let payload = "zero-alloc WriteFrameInto roundtrip".Bytes()
+	t.AssertOk(WriteFrameInto(wire, true, .Text, true, key, payload))
+	let out = List[U8].WithCapacity(64)
+	let pair = t.AssertSome(t.AssertOk(DecodeFrameInto(out, wire.AsSlice(), 0, true, 4096)))
+	t.Equal(pair.0.opcode, Opcode.Text)
+	t.Equal(BytesToString(out), "zero-alloc WriteFrameInto roundtrip")
+
+	// Fragmented Ping (FIN=0) rejected fail-closed
+	wire.Clear()
+	match WriteFrameInto(wire, false, .Ping, false, key, "hi".Bytes()) {
+		.Err(e) => t.Equal(e.kind, WsErrorKind.Protocol)
+		.Ok(_) => t.Fail("fragmented control frame must be rejected")
+	}
+
+	// Oversized Pong (>125 bytes) rejected fail-closed
+	let bigCtrl = List[U8].WithCapacity(126)
+	var i: I64 = 0
+	for i < 126 {
+		bigCtrl.Push(b'p')
+		i += 1
+	}
+	match WriteFrameInto(wire, true, .Pong, false, key, bigCtrl.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, WsErrorKind.LimitExceeded)
+		.Ok(_) => t.Fail("control frame >125B must be rejected")
+	}
+
+	// 1-byte Close payload rejected fail-closed
+	let oneByte: List[U8] = [0x03u8]
+	match WriteFrameInto(wire, true, .Close, false, key, oneByte.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, WsErrorKind.Protocol)
+		.Ok(_) => t.Fail("1-byte close payload must be rejected")
+	}
 }

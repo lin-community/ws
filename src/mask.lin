@@ -53,7 +53,7 @@ fun HasSimd128() -> Bool {
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
 	@NoGC
 	@Inline
-	// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid, pinned, and `start % 4 == 0`.
+	// SAFETY: Caller guarantees `dp[0..n]` and `sp[0..n]` are valid, pinned, and `start % 4 == 0`.
 	unsafe fun MaskTailPtr(dp: *U8, sp: *U8, start: I64, n: I64, maskKey: Array[U8, 4]) {
 		// SAFETY: Caller guarantees `dp[start..n]` and `sp[start..n]` are valid, pinned, and `start % 4 == 0`.
 		unsafe {
@@ -78,6 +78,71 @@ fun HasSimd128() -> Bool {
 			}
 		}
 	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `dp[0..n]` and `sp[0..n]` are valid, pinned, and `HasSimd256()`.
+	unsafe fun MaskPtrSimd256(dp: *U8, sp: *U8, n: I64, maskKey: Array[U8, 4]) {
+		unsafe {
+			let k32 = MaskKeyU8x32(maskKey)
+			let k16 = k32.lo
+			var i: I64 = 0
+			for n - i >= 128 {
+				let v0 = simd.U8x32.Load(sp + i).BitXor(k32)
+				let v1 = simd.U8x32.Load(sp + i + 32).BitXor(k32)
+				let v2 = simd.U8x32.Load(sp + i + 64).BitXor(k32)
+				let v3 = simd.U8x32.Load(sp + i + 96).BitXor(k32)
+				v0.Store(dp + i)
+				v1.Store(dp + i + 32)
+				v2.Store(dp + i + 64)
+				v3.Store(dp + i + 96)
+				i += 128
+			}
+			for n - i >= 32 {
+				simd.U8x32.Load(sp + i).BitXor(k32).Store(dp + i)
+				i += 32
+			}
+			if n - i >= 16 {
+				simd.U8x16.Load(sp + i).BitXor(k16).Store(dp + i)
+				i += 16
+			}
+			MaskTailPtr(dp, sp, i, n, maskKey)
+		}
+	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `dp[0..n]` and `sp[0..n]` are valid, pinned, and `HasSimd128()`.
+	unsafe fun MaskPtrSimd128(dp: *U8, sp: *U8, n: I64, maskKey: Array[U8, 4]) {
+		unsafe {
+			let k16 = MaskKeyU8x16(maskKey)
+			var i: I64 = 0
+			for n - i >= 128 {
+				let v0 = simd.U8x16.Load(sp + i).BitXor(k16)
+				let v1 = simd.U8x16.Load(sp + i + 16).BitXor(k16)
+				let v2 = simd.U8x16.Load(sp + i + 32).BitXor(k16)
+				let v3 = simd.U8x16.Load(sp + i + 48).BitXor(k16)
+				let v4 = simd.U8x16.Load(sp + i + 64).BitXor(k16)
+				let v5 = simd.U8x16.Load(sp + i + 80).BitXor(k16)
+				let v6 = simd.U8x16.Load(sp + i + 96).BitXor(k16)
+				let v7 = simd.U8x16.Load(sp + i + 112).BitXor(k16)
+				v0.Store(dp + i)
+				v1.Store(dp + i + 16)
+				v2.Store(dp + i + 32)
+				v3.Store(dp + i + 48)
+				v4.Store(dp + i + 64)
+				v5.Store(dp + i + 80)
+				v6.Store(dp + i + 96)
+				v7.Store(dp + i + 112)
+				i += 128
+			}
+			for n - i >= 16 {
+				simd.U8x16.Load(sp + i).BitXor(k16).Store(dp + i)
+				i += 16
+			}
+			MaskTailPtr(dp, sp, i, n, maskKey)
+		}
+	}
 }
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
@@ -92,6 +157,41 @@ fun HasSimd128() -> Bool {
 				dp[i] = sp[i] ^ maskKey[i & 3]
 				i += 1
 			}
+		}
+	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `dp[0..n]` and `sp[0..n]` are valid and pinned.
+	unsafe fun MaskPtrSimd256(dp: *U8, sp: *U8, n: I64, maskKey: Array[U8, 4]) {
+		unsafe {
+			MaskTailPtr(dp, sp, 0, n, maskKey)
+		}
+	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `dp[0..n]` and `sp[0..n]` are valid and pinned.
+	unsafe fun MaskPtrSimd128(dp: *U8, sp: *U8, n: I64, maskKey: Array[U8, 4]) {
+		unsafe {
+			let k16 = MaskKeyU8x16(maskKey)
+			var i: I64 = 0
+			for n - i >= 64 {
+				let v0 = simd.U8x16.Load(sp + i).BitXor(k16)
+				let v1 = simd.U8x16.Load(sp + i + 16).BitXor(k16)
+				let v2 = simd.U8x16.Load(sp + i + 32).BitXor(k16)
+				let v3 = simd.U8x16.Load(sp + i + 48).BitXor(k16)
+				v0.Store(dp + i)
+				v1.Store(dp + i + 16)
+				v2.Store(dp + i + 32)
+				v3.Store(dp + i + 48)
+				i += 64
+			}
+			for n - i >= 16 {
+				simd.U8x16.Load(sp + i).BitXor(k16).Store(dp + i)
+				i += 16
+			}
+			MaskTailPtr(dp, sp, i, n, maskKey)
 		}
 	}
 }
@@ -110,8 +210,8 @@ pub fun MaskSliceIntoScalar(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]
 	}
 }
 
-/// Appends `src` XOR-masked with `maskKey` into `dst` using `core.simd.{U8x32, U8x16}`
-/// (4x16B unrolled on NEON/SSE, 32B on AVX2) and 8B/4B word XOR tail, with portable scalar fallback.
+/// Appends `src` XOR-masked with `maskKey` into `dst` using `@NoGC` `core.simd.{U8x32, U8x16}`
+/// (8x16B unrolled on NEON/SSE, 4x32B on AVX2) and 8B/4B SWAR word XOR tail, with portable scalar fallback.
 pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 	let n = src.Len()
 	if n == 0 {
@@ -119,58 +219,30 @@ pub fun MaskSliceInto(dst: List[U8], src: Slice[U8], maskKey: Array[U8, 4]) {
 	}
 	if n >= 32 && HasSimd256() {
 		let oldLen = dst.Len()
-		let k32 = MaskKeyU8x32(maskKey)
-		let k16 = k32.lo
 		dst.Reserve(n)
 		fixed (dst, src) {
 			// SAFETY: `dst.Reserve(n)` ensures capacity >= `oldLen + n` before `SetLen`, `fixed`
-			// pins both buffers, subtraction-form guards keep every 32/16/8/4/1-byte access in `[0, n)`.
+			// pins both buffers, subtraction-form guards keep every access in `[0, n)`.
 			unsafe {
 				dst.SetLen(oldLen + n)
 				let sp = src.AsPtr() as *U8
 				let dp = (dst.AsPtr() + oldLen) as *U8
-				var i: I64 = 0
-				for n - i >= 32 {
-					simd.U8x32.Load(sp + i).BitXor(k32).Store(dp + i)
-					i += 32
-				}
-				if n - i >= 16 {
-					simd.U8x16.Load(sp + i).BitXor(k16).Store(dp + i)
-					i += 16
-				}
-				MaskTailPtr(dp, sp, i, n, maskKey)
+				MaskPtrSimd256(dp, sp, n, maskKey)
 			}
 		}
 		return
 	}
 	if n >= 16 && HasSimd128() {
 		let oldLen = dst.Len()
-		let k16 = MaskKeyU8x16(maskKey)
 		dst.Reserve(n)
 		fixed (dst, src) {
 			// SAFETY: `dst.Reserve(n)` ensures capacity >= `oldLen + n` before `SetLen`, `fixed`
-			// pins both buffers, subtraction-form guards keep every 64/16/8/4/1-byte access in `[0, n)`.
+			// pins both buffers, subtraction-form guards keep every access in `[0, n)`.
 			unsafe {
 				dst.SetLen(oldLen + n)
 				let sp = src.AsPtr() as *U8
 				let dp = (dst.AsPtr() + oldLen) as *U8
-				var i: I64 = 0
-				for n - i >= 64 {
-					let v0 = simd.U8x16.Load(sp + i).BitXor(k16)
-					let v1 = simd.U8x16.Load(sp + i + 16).BitXor(k16)
-					let v2 = simd.U8x16.Load(sp + i + 32).BitXor(k16)
-					let v3 = simd.U8x16.Load(sp + i + 48).BitXor(k16)
-					v0.Store(dp + i)
-					v1.Store(dp + i + 16)
-					v2.Store(dp + i + 32)
-					v3.Store(dp + i + 48)
-					i += 64
-				}
-				for n - i >= 16 {
-					simd.U8x16.Load(sp + i).BitXor(k16).Store(dp + i)
-					i += 16
-				}
-				MaskTailPtr(dp, sp, i, n, maskKey)
+				MaskPtrSimd128(dp, sp, n, maskKey)
 			}
 		}
 		return
@@ -207,8 +279,8 @@ pub fun MaskInto(dst: List[U8], src: List[U8], start: I64, count: I64, maskKey: 
 	MaskSliceInto(dst, src[s..s + actual], maskKey)
 }
 
-/// In-place RFC 6455 §5.3 XOR masking on `buf[start..start+count]` using `core.simd.{U8x32, U8x16}`
-/// (4x16B unrolled on NEON/SSE, 32B on AVX2) and 8B/4B word XOR tail (`0 B/op`, `0 allocs/op`).
+/// In-place RFC 6455 §5.3 XOR masking on `buf[start..start+count]` using `@NoGC` `core.simd.{U8x32, U8x16}`
+/// (8x16B unrolled on NEON/SSE, 4x32B on AVX2) and 8B/4B SWAR word XOR tail (`0 B/op`, `0 allocs/op`).
 pub fun MaskInPlace(buf: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]) {
 	let n = buf.Len()
 	let s = if start < 0 { 0 } else { start }
@@ -221,49 +293,21 @@ pub fun MaskInPlace(buf: List[U8], start: I64, count: I64, maskKey: Array[U8, 4]
 		return
 	}
 	if actual >= 32 && HasSimd256() {
-		let k32 = MaskKeyU8x32(maskKey)
-		let k16 = k32.lo
 		fixed (buf) {
 			// SAFETY: `s >= 0`, `actual > 0`, and `actual <= buf.Len() - s`; subtraction-form guards keep all accesses in `[0, actual)`.
 			unsafe {
 				let bp = (buf.AsPtr() + s) as *U8
-				var i: I64 = 0
-				for actual - i >= 32 {
-					simd.U8x32.Load(bp + i).BitXor(k32).Store(bp + i)
-					i += 32
-				}
-				if actual - i >= 16 {
-					simd.U8x16.Load(bp + i).BitXor(k16).Store(bp + i)
-					i += 16
-				}
-				MaskTailPtr(bp, bp, i, actual, maskKey)
+				MaskPtrSimd256(bp, bp, actual, maskKey)
 			}
 		}
 		return
 	}
 	if actual >= 16 && HasSimd128() {
-		let k16 = MaskKeyU8x16(maskKey)
 		fixed (buf) {
 			// SAFETY: `s >= 0`, `actual > 0`, and `actual <= buf.Len() - s`; subtraction-form guards keep all accesses in `[0, actual)`.
 			unsafe {
 				let bp = (buf.AsPtr() + s) as *U8
-				var i: I64 = 0
-				for actual - i >= 64 {
-					let v0 = simd.U8x16.Load(bp + i).BitXor(k16)
-					let v1 = simd.U8x16.Load(bp + i + 16).BitXor(k16)
-					let v2 = simd.U8x16.Load(bp + i + 32).BitXor(k16)
-					let v3 = simd.U8x16.Load(bp + i + 48).BitXor(k16)
-					v0.Store(bp + i)
-					v1.Store(bp + i + 16)
-					v2.Store(bp + i + 32)
-					v3.Store(bp + i + 48)
-					i += 64
-				}
-				for actual - i >= 16 {
-					simd.U8x16.Load(bp + i).BitXor(k16).Store(bp + i)
-					i += 16
-				}
-				MaskTailPtr(bp, bp, i, actual, maskKey)
+				MaskPtrSimd128(bp, bp, actual, maskKey)
 			}
 		}
 		return

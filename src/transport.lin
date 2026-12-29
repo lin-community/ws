@@ -132,6 +132,33 @@ def Transport {
 		}
 	}
 
+	/// Writes multiple byte slices using OS scatter-gather `writev(2)` on Plain TCP (`0` payload copy),
+	/// falling back to sequential `WriteAll` on TLS, hijacked, or custom transports.
+	pub fun WriteAllVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+		if bufs.Len() == 0 {
+			return .Ok(.())
+		}
+		match *self {
+			.Plain(tcp0) => {
+				var tcp = tcp0
+				let res = tcp.WriteAllVectored(bufs)
+				*self = .Plain(tcp)
+				res
+			}
+			_ => {
+				var i: I64 = 0
+				let n = bufs.Len()
+				for i < n {
+					if bufs[i].Len() > 0 {
+						try self.WriteAll(bufs[i])
+					}
+					i += 1
+				}
+				.Ok(.())
+			}
+		}
+	}
+
 	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` buffers.
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
 		self.WriteAll(data.AsSlice())
@@ -229,6 +256,14 @@ def Transport {
 				c0.close()
 				*self = .Custom(c0)
 			}
+		}
+	}
+
+	/// Returns `true` when this transport is plain TCP (`Transport.Plain`).
+	pub fun IsPlain(self) -> Bool {
+		match self {
+			.Plain(_) => true
+			_ => false
 		}
 	}
 

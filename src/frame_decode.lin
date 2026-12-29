@@ -89,12 +89,10 @@ pub fun DecodeFrameHeader(
 		if (buf[offset + 2] & (0x80 as U8)) != 0 as U8 {
 			return .Err(WsError.New(.Protocol, "ws: 64-bit payload length MSB must be 0"))
 		}
-		var len64: U64 = 0 as U64
-		var k = 0
-		for k < 8 {
-			len64 = (len64 << (8 as U64)) | (buf[offset + 2 + k] as U64)
-			k += 1
-		}
+		let len64: U64 = ((buf[offset + 2] as U64) << 56u64) | ((buf[offset + 3] as U64) << 48u64) |
+			((buf[offset + 4] as U64) << 40u64) | ((buf[offset + 5] as U64) << 32u64) |
+			((buf[offset + 6] as U64) << 24u64) | ((buf[offset + 7] as U64) << 16u64) |
+			((buf[offset + 8] as U64) << 8u64) | (buf[offset + 9] as U64)
 		payloadLen = len64 as I64
 		if payloadLen <= 65535 {
 			return .Err(WsError.New(.Protocol, "ws: non-minimal 64-bit payload length encoding"))
@@ -155,6 +153,24 @@ fun ValidateClosePayloadRaw(raw: Slice[U8], masked: Bool, maskKey: Array[U8, 4])
 	ValidateClosePayloadSlice(scratch[0..n])
 }
 
+/// Decodes and appends a frame payload directly from a pre-validated `FrameHeader` into `dst`,
+/// avoiding duplicate header parsing on streaming `ReadEvent` / `ReadMessageInto` paths.
+fun DecodePayloadFromHeaderInto(dst: List[U8], buf: Slice[U8], hdr: FrameHeader) -> Unit ! WsError {
+	let payloadSlice = buf[hdr.payloadOffset..hdr.payloadOffset + hdr.payloadLen]
+	if hdr.opcode == .Close {
+		try ValidateClosePayloadRaw(payloadSlice, hdr.masked, hdr.maskKey)
+	}
+	if hdr.payloadLen > 0 {
+		if hdr.masked {
+			MaskSliceInto(dst, payloadSlice, hdr.maskKey)
+		} else {
+			dst.Reserve(hdr.payloadLen)
+			dst.AppendSlice(payloadSlice)
+		}
+	}
+	.Ok(.())
+}
+
 /// Incrementally parses a single RFC 6455 frame from `buf` starting at `offset` and appends
 /// its unmasked payload directly into `dst` (achieving `0 B/op`, `0 allocs/op` when `dst` has capacity).
 /// - Returns `.Ok(.None)` when `buf[offset..]` contains an incomplete frame prefix (leaving `dst` untouched).
@@ -175,19 +191,7 @@ pub fun DecodeFrameInto(
 		return .Ok(.None)
 	}
 
-	let payloadSlice = buf[hdr.payloadOffset..hdr.payloadOffset + hdr.payloadLen]
-	if hdr.opcode == .Close {
-		try ValidateClosePayloadRaw(payloadSlice, hdr.masked, hdr.maskKey)
-	}
-
-	if hdr.payloadLen > 0 {
-		if hdr.masked {
-			MaskSliceInto(dst, payloadSlice, hdr.maskKey)
-		} else {
-			dst.Reserve(hdr.payloadLen)
-			dst.AppendSlice(payloadSlice)
-		}
-	}
+	try DecodePayloadFromHeaderInto(dst, buf, hdr)
 
 	let meta = FrameMeta{
 		fin: hdr.fin

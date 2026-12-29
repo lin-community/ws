@@ -164,14 +164,15 @@ fun FrameHeaderLen(payloadLen: I64, masked: Bool) -> I64 {
 	2 + lenBytes + maskBytes
 }
 
-fun AppendFrameHeaderBytes(
-	dst: List[U8],
+@NoGC
+@Inline
+fun BuildFrameHeaderArray(
 	fin: Bool,
 	opcode: Opcode,
 	masked: Bool,
 	maskKey: Array[U8, 4],
 	payloadLen: I64,
-) {
+) -> struct(Array[U8, 14], I64) {
 	var hdr: Array[U8, 14] = Array.Zero()
 	let n = payloadLen
 	let finBit = if fin { 0x80 } else { 0x00 }
@@ -207,7 +208,20 @@ fun AppendFrameHeaderBytes(
 		hdr[hLen + 3] = maskKey[3]
 		hLen += 4
 	}
-	dst.AppendSlice(hdr.AsSlice()[0..hLen])
+	.(hdr, hLen)
+}
+
+fun AppendFrameHeaderBytes(
+	dst: List[U8],
+	fin: Bool,
+	opcode: Opcode,
+	masked: Bool,
+	maskKey: Array[U8, 4],
+	payloadLen: I64,
+) {
+	let pair = BuildFrameHeaderArray(fin, opcode, masked, maskKey, payloadLen)
+	let hdr = pair.0
+	dst.AppendSlice(hdr.AsSlice()[0..pair.1])
 }
 
 fun AppendFramePayloadBytes(dst: List[U8], payload: List[U8], masked: Bool, maskKey: Array[U8, 4]) {
@@ -260,6 +274,19 @@ pub fun EncodeSliceInto(
 		}
 	}
 	.Ok(.())
+}
+
+/// Validates and writes an RFC 6455 wire frame for `payload` into `dst` (zero-alloc when `dst` has capacity).
+/// Alias for `EncodeSliceInto` paired with `Conn.ReadFrameInto`.
+pub fun WriteFrameInto(
+	dst: List[U8],
+	fin: Bool,
+	opcode: Opcode,
+	masked: Bool,
+	maskKey: Array[U8, 4],
+	payload: Slice[U8],
+) -> Unit ! WsError {
+	EncodeSliceInto(dst, fin, opcode, masked, maskKey, payload)
 }
 
 /// Validates and appends `frame` encoded as RFC 6455 wire bytes into `dst`.

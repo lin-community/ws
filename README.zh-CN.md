@@ -9,8 +9,9 @@
 - **零依赖纯 Lin**：要求 **Lin `>=0.22.0`**，零外部依赖（`[pure]`）。`wss://` 直接委托官方 `std.tls`，PEM / X.509 根证书解析委托 `std.crypto`，SHA-1（`Sha1Bytes`、`Sha1Hex`）与 `Sec-WebSocket-Accept`（`ComputeAcceptKey`）为纯 Lin 实现。
 - **RFC 6455 打开握手**：提供客户端密钥生成（确定性/自定义 RNG 辅助 `GenerateClientKey` 与操作系统 CSPRNG 的 `GenerateClientKeySecure`）、HTTP/1.1 升级请求构造（`BuildClientHandshake`）、服务端 `101 Switching Protocols` 响应校验（`ValidateServerHandshake`）以及 `std.http.Request` 服务端升级接口（`UpgradeRequest`、`UpgradeRequestWithProtocol`、`AcceptUpgrade`、`AcceptUpgradeWithOptions`、`AcceptUpgradeTls`、`AcceptUpgradeTlsWithOptions`、`AcceptHijacked`、`AcceptHijackedWithProtocol`、`AcceptStreamTls`）。
 - **结构化错误（`WsError` / `WsErrorKind`）**：所有可失败公共 API 统一返回 `! WsError`（含 `kind: WsErrorKind`：`.InvalidInput` / `.Protocol` / `.LimitExceeded` / `.Timeout` / `.Closed` / `.Tls` / `.Io` 与 `message: String`，实现 `Eq` 与 `ToString`；相对 `0.4.x` 的 `! String` 为破坏性变更）。
-- **SIMD 加速 Mask XOR**：`MaskSliceInto` / `MaskInto` / `MaskSlice` 与原地 `MaskInPlace` 使用 `core.simd.{U8x32, U8x16}`，经 `core.cpu.Has(...)` 动态门控（x86_64 AVX2 32B、ARM64 ASIMD/NEON 与 x86_64 SSE4.2 的 4×16B 展开），搭配 8B/4B 非对齐字 XOR 尾部、减法形式边界检查与安全标量回退（`MaskSliceIntoScalar`）。仅 `src/mask.lin` 内含窄作用域、严格边界检查的 `fixed` + `unsafe` 块用于 `U8x32`/`U8x16.{Load, Store}`（零 FFI、零 `unsafe` 公共 API）。
-- **流式帧编解码与单拷贝帧头**：提供 `EncodeFrame`、零分配 `DecodeFrameHeader` / `DecodeFrameInto`（复用满容量 `dst` 时 `0 B/op`、`0 allocs/op`）、单拷贝帧头以及向后兼容的 `DecodeFrame` / `DecodeFrameAt`；支持 7-bit / 16-bit（`126`）/ 64-bit（`127`）载荷长度，严格执行 RFC 6455 协议校验（RSV1..3 位、最短长度编码、掩码方向、控制帧不变量与 `CloseCode` 合法性）。
+- **SIMD 加速 Mask XOR（`@NoGC`）**：`MaskSliceInto` / `MaskInto` / `MaskSlice` 与原地 `MaskInPlace` 使用 `@NoGC` `core.simd.{U8x32, U8x16}` 内核，经 `core.cpu.Has(...)` 动态门控（x86_64 AVX2 4×32B、ARM64 ASIMD/NEON 与 x86_64 SSE4.2 8×16B 展开），搭配 8B/4B SWAR 非对齐字 XOR 尾部（Apple M6 上达 `84–91 GB/s`，相对标量提速约 `600×`）与安全标量回退（`MaskSliceIntoScalar`）。
+- **SIMD + SWAR RFC 3629 UTF-8 快速路径**：`IsValidUtf8` / `IsValidUtf8Slice` 采用 `@NoGC` 4×16B（`64B`）`core.simd.U8x16` ASCII 扫描与 8B SWAR 尾部（Apple M6 上达 `~66 GB/s`，相对标量提速 `>60×`），消除大 `Text` 帧校验瓶颈。
+- **流式帧编解码与零拷贝向量 I/O**：提供 `EncodeFrame`、零分配 `WriteFrameInto` / `EncodeSliceInto` / `DecodeFrameHeader` / `DecodeFrameInto` / `Conn.ReadFrameInto` / `Conn.ReadMessageInto` / `Conn.SendTextSlice`，以及基于 `TcpStream.WriteAllVectored`（`writev(2)`）的明文无掩码服务端帧头+载荷零拷贝合并发送与批量 `SendPreEncodedBatch`；严格执行 RFC 6455 协议校验。
 - **分片状态机（`Assembler`）**：跨 `Continuation` 帧重组多帧 `Text` / `Binary` 消息，按 RFC 6455 §5.4 允许控制帧 `Ping` / `Pong` / `Close` 交错，并跨分片边界校验 RFC 3629 UTF-8。
 - **统一 `Plain | Tls | Hijacked` 传输抽象（`Conn`）**：`Transport{ Plain(net.TcpStream) | Tls(tls.TlsStream) | Hijacked(http.Conn) }` 同时覆盖 `ws://`、`wss://` 与 `std.http.ResponseWriter.Hijack()` 升级（并在 `0.5.1` 新增 `WsCustomTransport`、升级额外请求头/Early-Data 与零分配中继缓冲）。读取直接追加到连接缓冲并做均摊 O(1) 压缩，写入直接流式发送 `Slice[U8]`。
 - **安全 `wss://` 默认值**：`Connect` / `ConnectWithOptions` 优先完成 `std.tls` TLS 1.3 握手，默认校验系统根证书与主机名，证书或域名不匹配直接报错且绝不降级为明文；可通过 `ConnectOptions.rootCaPem` 指定自定义 CA PEM。
@@ -22,14 +23,27 @@
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.5.3"
+"lin-community/ws" = "0.5.4"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.5.3` 为 **0 依赖**包，最低要求 **Lin `>=0.22.0`**；新增 Autobahn RFC 6455 帧头预检防炸弹 DoS 加固（`Assembler.PreflightHeader`、`Conn.SetMaxFrameBytes` / `SetMaxMessageBytes` / `MaxMessageBytes`、`AcceptOptions.{maxFrameBytes, maxMessageBytes}`），修复超大控制帧按 RFC 6455 §5.5 返回 Close `1002`，并新增单端口升级接口 `AcceptUpgradeWithOptions` / `AcceptUpgradeTls`。
+`ws@0.5.4` 为 **0 依赖**包，最低要求 **Lin `>=0.22.0-rc.1`**，全面优化数据路径：`@NoGC` 128B 展开 SIMD 掩码（`84–91 GB/s`）、`@NoGC` 64B SIMD UTF-8 校验（`66 GB/s`）、`writev(2)` 零拷贝 `WriteAllVectored` 帧头+载荷合并发送与批处理、`WriteFrameInto` / `SendTextSlice` / `ConnWriter.SendBinarySlice`、`ReadEvent`/`ReadMessageInto` 单次帧头解析与按需读块。
+
+## 性能基准（Apple M6，`Lin 0.22.0-rc.1 --opt speed`）
+
+| 场景 | 优化前（`0.5.3`） | 优化后（`0.5.4`） | 提升 / 对比 |
+|---|---:|---:|---|
+| Mask 64 KiB（`MaskSliceInto`） | 36.13 GB/s (1,813 ns) | **84.68 GB/s (773 ns)** | **2.34×** vs 0.5.3 / **600×** vs 标量 / **3.5×** vs Go（`24.16 GB/s`） |
+| Mask 64 KiB（`MaskInPlace`） | 36.76 GB/s (1,782 ns) | **90.82 GB/s (721 ns)** | **2.47×** vs 0.5.3 |
+| Mask 1 MiB（`MaskInPlace`） | 32.38 GB/s (32.4 µs) | **78.84 GB/s (13.3 µs)** | **2.43×** vs 0.5.3 / **2.08×** vs Go（`37.92 GB/s`） |
+| UTF-8 校验 64 KiB（ASCII） | 1.07 GB/s (61.0 µs) | **63.66 GB/s (1.03 µs)** | **59.3×** vs 0.5.3 |
+| UTF-8 校验 1 MiB（ASCII） | 1.07 GB/s (973.9 µs) | **66.81 GB/s (15.7 µs)** | **62.1×** vs 0.5.3 |
+| 64 KiB 掩码帧编解码 | 516 / 515 kops/s | **1,151 / 1,181 kops/s** | **2.23× / 2.29×**（`75–77 GB/s`） |
+| 回环 Echo 64 KiB 文本（`ReadEvent`） | 5 kops/s (184.4 µs/rtt, 710 MB/s) | **18 kops/s (53.2 µs/rtt, 2,465 MB/s)** | 双向吞吐 **3.47×** |
+| 回环 Echo 64 KiB 二进制（零分配） | 20 kops/s (49.5 µs/rtt, 2,646 MB/s) | **22 kops/s (44.9 µs/rtt, 2,916 MB/s)** | **+10.2%**（零拷贝 `writev` + 按需读取） |
 
 ## 快速上手
 

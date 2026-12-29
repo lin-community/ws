@@ -171,6 +171,11 @@ def ConnWriter {
 		t.WriteAll(data)
 	}
 
+	fun WritePlainVectoredLocked(self, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+		var tcp = self.stream
+		tcp.WriteAllVectored(bufs)
+	}
+
 	fun SendSlicePlain(
 		self,
 		fin: Bool,
@@ -183,13 +188,33 @@ def ConnWriter {
 		if self.writeState.closed.Load() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
+		try ValidateSliceForSend(fin, opcode, payload)
 		LockWrite(self.writeSem)
 		if self.writeState.closed.Load() {
 			UnlockWrite(self.writeSem)
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
+		if !masked {
+			let hdrPair = BuildFrameHeaderArray(fin, opcode, false, Array[U8, 4].Zero(), payload.Len())
+			let hdr = hdrPair.0
+			let hdrSlice = hdr.AsSlice()[0..hdrPair.1]
+			let writeRes = if payload.Len() == 0 {
+				self.WritePlainSliceLocked(hdrSlice)
+			} else {
+				let iov: Array[Slice[U8], 2] = [hdrSlice, payload]
+				self.WritePlainVectoredLocked(iov.AsSlice())
+			}
+			UnlockWrite(self.writeSem)
+			return match writeRes {
+				.Ok(_) => .Ok(.())
+				.Err(e) => {
+					self.Shutdown()
+					.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
+				}
+			}
+		}
 		var maskKey = explicitMaskKey
-		if useConnMask && masked {
+		if useConnMask {
 			maskKey = match NextMaskKeyFromState(self.writeState) {
 				.Ok(k) => k
 				.Err(e) => {
@@ -199,10 +224,11 @@ def ConnWriter {
 			}
 		}
 		self.writeState.writeBuf.Clear()
-		if let .Err(e) = EncodeSliceInto(self.writeState.writeBuf, fin, opcode, masked, maskKey, payload) {
-			self.writeState.writeBuf.Clear()
-			UnlockWrite(self.writeSem)
-			return .Err(e)
+		let n = payload.Len()
+		self.writeState.writeBuf.Reserve(FrameHeaderLen(n, true) + n)
+		AppendFrameHeaderBytes(self.writeState.writeBuf, fin, opcode, true, maskKey, n)
+		if n > 0 {
+			MaskSliceInto(self.writeState.writeBuf, payload, maskKey)
 		}
 		let writeRes = self.WritePlainListLocked(self.writeState.writeBuf)
 		self.writeState.writeBuf.Clear()
@@ -217,6 +243,14 @@ def ConnWriter {
 		}
 	}
 
+	/// Sends a UTF-8 `Text` message from a `Slice[U8]` without copying the caller payload (automatically masked when `self.isClient == true`).
+	pub fun SendTextSlice(self, payload: Slice[U8]) -> Unit ! WsError {
+		if !IsValidUtf8Slice(payload) {
+			return .Err(WsError.New(.InvalidInput, "ws: SendText payload must be valid UTF-8"))
+		}
+		self.SendSlicePlain(true, .Text, self.isClient, Array[U8, 4].Zero(), true, payload)
+	}
+
 	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
 	pub fun SendText(self, text: String) -> Unit ! WsError {
 		if !text.IsValidUtf8() {
@@ -225,9 +259,14 @@ def ConnWriter {
 		self.SendSlicePlain(true, .Text, self.isClient, Array[U8, 4].Zero(), true, text.Bytes())
 	}
 
+	/// Sends a `Binary` message from a `Slice[U8]` without copying the caller payload (automatically masked when `self.isClient == true`).
+	pub fun SendBinarySlice(self, payload: Slice[U8]) -> Unit ! WsError {
+		self.SendSlicePlain(true, .Binary, self.isClient, Array[U8, 4].Zero(), true, payload)
+	}
+
 	/// Sends a `Binary` message (automatically masked when `self.isClient == true`).
 	pub fun SendBinary(self, data: List[U8]) -> Unit ! WsError {
-		self.SendSlicePlain(true, .Binary, self.isClient, Array[U8, 4].Zero(), true, data.AsSlice())
+		self.SendBinarySlice(data.AsSlice())
 	}
 
 	/// Writes a pre-encoded unmasked RFC 6455 frame directly to a server connection (`!self.isClient`).

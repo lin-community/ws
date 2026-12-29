@@ -69,6 +69,37 @@ def Conn {
 		}
 	}
 
+	fun IsPlainTransport(self) -> Bool {
+		match self.transport {
+			.Some(.Plain(_)) => true
+			.Some(_) => false
+			.None => match self.stream {
+				.Some(_) => true
+				.None => false
+			}
+		}
+	}
+
+	fun WriteTransportVectoredLocked(var self, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+		match self.transport {
+			.Some(t0) => {
+				let t = t0
+				let r = t.WriteAllVectored(bufs)
+				self.transport = .Some(t)
+				r
+			}
+			.None => {
+				match self.stream {
+					.Some(s) => {
+						var tcp = s
+						tcp.WriteAllVectored(bufs)
+					}
+					.None => .Err(io.IoError.New(.BrokenPipe, "ws: connection has no underlying transport"))
+				}
+			}
+		}
+	}
+
 	fun SendSliceInternal(
 		var self,
 		fin: Bool,
@@ -81,10 +112,32 @@ def Conn {
 		if self.IsClosed() {
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
 		}
+		try ValidateSliceForSend(fin, opcode, payload)
 		LockWrite(self.writeSem)
 		if self.IsClosed() {
 			UnlockWrite(self.writeSem)
 			return .Err(WsError.New(.Closed, "ws: connection is closed"))
+		}
+		// Zero-copy vectored send for unmasked frames over Plain TCP: coalesce stack header
+		// + caller payload slice in a single OS writev(2) without copying payload into writeBuf.
+		if !masked && self.IsPlainTransport() {
+			let hdrPair = BuildFrameHeaderArray(fin, opcode, false, Array[U8, 4].Zero(), payload.Len())
+			let hdr = hdrPair.0
+			let hdrSlice = hdr.AsSlice()[0..hdrPair.1]
+			let writeRes = if payload.Len() == 0 {
+				self.WriteTransportSliceLocked(hdrSlice)
+			} else {
+				let iov: Array[Slice[U8], 2] = [hdrSlice, payload]
+				self.WriteTransportVectoredLocked(iov.AsSlice())
+			}
+			UnlockWrite(self.writeSem)
+			return match writeRes {
+				.Ok(_) => .Ok(.())
+				.Err(e) => {
+					self.Shutdown()
+					.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
+				}
+			}
 		}
 		var maskKey = explicitMaskKey
 		if useConnMask && masked {
@@ -96,24 +149,33 @@ def Conn {
 				}
 			}
 		}
+		let n = payload.Len()
 		var writeRes: Unit ! io.IoError = .Ok(.())
 		match self.writeState {
 			.Some(st) => {
 				st.writeBuf.Clear()
-				if let .Err(e) = EncodeSliceInto(st.writeBuf, fin, opcode, masked, maskKey, payload) {
-					st.writeBuf.Clear()
-					UnlockWrite(self.writeSem)
-					return .Err(e)
+				st.writeBuf.Reserve(FrameHeaderLen(n, masked) + n)
+				AppendFrameHeaderBytes(st.writeBuf, fin, opcode, masked, maskKey, n)
+				if n > 0 {
+					if masked {
+						MaskSliceInto(st.writeBuf, payload, maskKey)
+					} else {
+						st.writeBuf.AppendSlice(payload)
+					}
 				}
 				writeRes = self.WriteTransportListLocked(st.writeBuf)
 				st.writeBuf.Clear()
 				MaybeShrinkWriteBuf(st)
 			}
 			.None => {
-				let tmp: List[U8] = []
-				if let .Err(e) = EncodeSliceInto(tmp, fin, opcode, masked, maskKey, payload) {
-					UnlockWrite(self.writeSem)
-					return .Err(e)
+				let tmp: List[U8] = List[U8].WithCapacity(FrameHeaderLen(n, masked) + n)
+				AppendFrameHeaderBytes(tmp, fin, opcode, masked, maskKey, n)
+				if n > 0 {
+					if masked {
+						MaskSliceInto(tmp, payload, maskKey)
+					} else {
+						tmp.AppendSlice(payload)
+					}
 				}
 				writeRes = self.WriteTransportListLocked(tmp)
 			}
@@ -126,6 +188,35 @@ def Conn {
 				.Err(WsError.New(if e.kind == .TimedOut { .Timeout } else { .Io }, e.ToString()))
 			}
 		}
+	}
+
+	fun WritePreEncodedBatchVectoredLocked(var self, frames: Slice[List[U8]]) -> Unit ! io.IoError {
+		let count = frames.Len()
+		let empty: List[U8] = []
+		let emptySlice = empty.AsSlice()
+		var iov: Array[Slice[U8], 16] = [
+			emptySlice, emptySlice, emptySlice, emptySlice, emptySlice, emptySlice, emptySlice,
+			emptySlice, emptySlice, emptySlice, emptySlice, emptySlice, emptySlice, emptySlice,
+			emptySlice, emptySlice,
+		]
+		var batchLen: I64 = 0
+		var i: I64 = 0
+		for i < count {
+			let f = frames[i]
+			if f.Len() > 0 {
+				iov[batchLen] = f.AsSlice()
+				batchLen += 1
+				if batchLen == 16 {
+					try self.WriteTransportVectoredLocked(iov.AsSlice()[0..16])
+					batchLen = 0
+				}
+			}
+			i += 1
+		}
+		if batchLen > 0 {
+			try self.WriteTransportVectoredLocked(iov.AsSlice()[0..batchLen])
+		}
+		.Ok(.())
 	}
 
 	fun WritePreEncodedBatchIntoLocked(
@@ -168,6 +259,9 @@ def Conn {
 	}
 
 	fun WritePreEncodedBatchLocked(var self, frames: Slice[List[U8]], chunkLimit: I64) -> Unit ! io.IoError {
+		if self.IsPlainTransport() {
+			return self.WritePreEncodedBatchVectoredLocked(frames)
+		}
 		match self.writeState {
 			.Some(st) => {
 				let res = self.WritePreEncodedBatchIntoLocked(frames, st.writeBuf, chunkLimit)
@@ -344,12 +438,20 @@ def Conn {
 		}
 	}
 
-	fun ReadMoreIntoBuf(var self) -> Unit ! WsError {
+	fun ReadMoreForNeed(var self, needBytes: I64) -> Unit ! WsError {
 		self.CompactReadBuf()
-		let chunkSize = if self.recvChunkBytes > 0 {
+		let baseChunk = if self.recvChunkBytes > 0 {
 			self.recvChunkBytes
 		} else {
 			DEFAULT_RECV_CHUNK_BYTES
+		}
+		var chunkSize = baseChunk
+		if needBytes > chunkSize {
+			chunkSize = if needBytes > WRITE_BUF_SHRINK_CAP {
+				WRITE_BUF_SHRINK_CAP
+			} else {
+				needBytes
+			}
 		}
 		let n = match self.ReadTransport(self.readBuf, chunkSize) {
 			.Ok(c) => c
@@ -366,6 +468,10 @@ def Conn {
 			return .Err(WsError.New(.Closed, "ws: unexpected EOF on WebSocket stream"))
 		}
 		.Ok(.())
+	}
+
+	fun ReadMoreIntoBuf(var self) -> Unit ! WsError {
+		self.ReadMoreForNeed(0)
 	}
 
 	/// Encodes and writes a raw `Frame` over the underlying transport without a `String` copy.
@@ -478,6 +584,14 @@ def Conn {
 		self.SendSliceInternal(true, .Close, self.isClient, Array[U8, 4].Zero(), true, payload.AsSlice())
 	}
 
+	/// Sends a UTF-8 `Text` message from a `Slice[U8]` without copying the caller payload (automatically masked when `self.isClient == true`).
+	pub fun SendTextSlice(var self, payload: Slice[U8]) -> Unit ! WsError {
+		if !IsValidUtf8Slice(payload) {
+			return .Err(WsError.New(.InvalidInput, "ws: SendText payload must be valid UTF-8"))
+		}
+		self.SendSliceInternal(true, .Text, self.isClient, Array[U8, 4].Zero(), true, payload)
+	}
+
 	/// Sends a UTF-8 `Text` message (automatically masked when `self.isClient == true`).
 	pub fun SendText(var self, text: String) -> Unit ! WsError {
 		if !text.IsValidUtf8() {
@@ -585,57 +699,100 @@ def Conn {
 						self.FailProtocol(e)
 						return .Err(e)
 					}
-					if self.readBuf.Len() - self.readPos < hdr.totalLen {
-						try self.ReadMoreIntoBuf()
+					let avail = self.readBuf.Len() - self.readPos
+					if avail < hdr.totalLen {
+						try self.ReadMoreForNeed(hdr.totalLen - avail)
 						continue
 					}
-					let decoded = match DecodeFrameAt(self.readBuf, self.readPos, !self.isClient, self.maxFrameBytes) {
+					let nextPos = self.readPos + hdr.totalLen
+					let rawPayload = self.readBuf.AsSlice()[hdr.payloadOffset..hdr.payloadOffset + hdr.payloadLen]
+					// Fast path: single unfragmented Text frame — validate UTF-8 and construct String
+					// directly from readBuf (unmasked) or reusable frameScratch (masked), skipping
+					// an intermediate owning `List[U8]` allocation and duplicate header decode.
+					if hdr.fin && hdr.opcode == .Text && !self.assembler.IsFragmented() {
+						let text = if !hdr.masked {
+							if !IsValidUtf8Slice(rawPayload) {
+								let e = WsError.New(.Protocol, "ws: invalid UTF-8 in Text message")
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+							if hdr.payloadLen == 0 {
+								""
+							} else {
+								String.FromBytes(rawPayload)
+							}
+						} else {
+							self.frameScratch.Clear()
+							if hdr.payloadLen > 0 {
+								MaskSliceInto(self.frameScratch, rawPayload, hdr.maskKey)
+							}
+							if !IsValidUtf8Slice(self.frameScratch.AsSlice()) {
+								self.frameScratch.Clear()
+								let e = WsError.New(.Protocol, "ws: invalid UTF-8 in Text message")
+								self.FailProtocol(e)
+								return .Err(e)
+							}
+							let s = BytesToString(self.frameScratch)
+							self.frameScratch.Clear()
+							if self.frameScratch.Cap() > WRITE_BUF_SHRINK_CAP {
+								self.frameScratch = []
+							}
+							s
+						}
+						self.readPos = nextPos
+						self.CompactReadBuf()
+						return .Ok(Event.Text(text))
+					}
+					let payload = if hdr.masked {
+						MaskSlice(self.readBuf, hdr.payloadOffset, hdr.payloadLen, hdr.maskKey)
+					} else {
+						SliceBytes(self.readBuf, hdr.payloadOffset, hdr.payloadOffset + hdr.payloadLen)
+					}
+					if hdr.opcode == .Close {
+						if let .Err(e) = ValidateClosePayload(payload) {
+							self.FailProtocol(e)
+							return .Err(e)
+						}
+					}
+					let frame = Frame{
+						fin: hdr.fin
+						opcode: hdr.opcode
+						masked: hdr.masked
+						maskKey: hdr.maskKey
+						payload: payload
+					}
+					self.readPos = nextPos
+					self.CompactReadBuf()
+					let maybeEv = match self.assembler.FeedOwned(frame) {
 						.Ok(v) => v
 						.Err(e) => {
 							self.FailProtocol(e)
 							return .Err(e)
 						}
 					}
-					match decoded {
-						.Some(pair) => {
-							let frame = pair.0
-							self.readPos = pair.1
-							self.CompactReadBuf()
-							let maybeEv = match self.assembler.FeedOwned(frame) {
-								.Ok(v) => v
-								.Err(e) => {
-									self.FailProtocol(e)
-									return .Err(e)
-								}
-							}
-							if let .Some(ev) = maybeEv {
-								match ev {
-									.Ping(data) => {
-										if !self.IsCloseSent() {
-											match self.SendPong(data) {
-												.Ok(_) => {}
-												.Err(e) => {
-													self.Shutdown()
-													return .Err(e)
-												}
-											}
+					if let .Some(ev) = maybeEv {
+						match ev {
+							.Ping(data) => {
+								if !self.IsCloseSent() {
+									match self.SendPong(data) {
+										.Ok(_) => {}
+										.Err(e) => {
+											self.Shutdown()
+											return .Err(e)
 										}
-										return .Ok(Event.Ping(data))
 									}
-									.Close(code, reason) => {
-										if !self.IsCloseSent() {
-											let replyPayload = BuildCloseReplyPayload(code)
-											_ = self.SendCloseOnce(replyPayload)
-										}
-										self.Shutdown()
-										return .Ok(Event.Close(code, reason))
-									}
-									_ => return .Ok(ev)
 								}
+								return .Ok(Event.Ping(data))
 							}
-						}
-						.None => {
-							try self.ReadMoreIntoBuf()
+							.Close(code, reason) => {
+								if !self.IsCloseSent() {
+									let replyPayload = BuildCloseReplyPayload(code)
+									_ = self.SendCloseOnce(replyPayload)
+								}
+								self.Shutdown()
+								return .Ok(Event.Close(code, reason))
+							}
+							_ => return .Ok(ev)
 						}
 					}
 				}
@@ -733,30 +890,18 @@ def Conn {
 							return .Err(e)
 						}
 					}
-					if self.readBuf.Len() - self.readPos < hdr.totalLen {
-						try self.ReadMoreIntoBuf()
+					let avail = self.readBuf.Len() - self.readPos
+					if avail < hdr.totalLen {
+						try self.ReadMoreForNeed(hdr.totalLen - avail)
 						continue
 					}
 					if hdr.opcode.IsControl() {
 						self.frameScratch.Clear()
-						let decoded = match DecodeFrameInto(
-							self.frameScratch,
-							self.readBuf.AsSlice(),
-							self.readPos,
-							!self.isClient,
-							self.maxFrameBytes,
-						) {
-							.Ok(.Some(pair)) => pair
-							.Ok(.None) => {
-								try self.ReadMoreIntoBuf()
-								continue
-							}
-							.Err(e) => {
-								self.FailProtocol(e)
-								return .Err(e)
-							}
+						if let .Err(e) = DecodePayloadFromHeaderInto(self.frameScratch, self.readBuf.AsSlice(), hdr) {
+							self.FailProtocol(e)
+							return .Err(e)
 						}
-						self.readPos = decoded.1
+						self.readPos += hdr.totalLen
 						self.CompactReadBuf()
 						match hdr.opcode {
 							.Ping => {
@@ -798,18 +943,11 @@ def Conn {
 							}
 						}
 					} else if hdr.opcode.IsData() {
-						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
-							.Ok(.Some(pair)) => pair
-							.Ok(.None) => {
-								try self.ReadMoreIntoBuf()
-								continue
-							}
-							.Err(e) => {
-								self.FailProtocol(e)
-								return .Err(e)
-							}
+						if let .Err(e) = DecodePayloadFromHeaderInto(dst, self.readBuf.AsSlice(), hdr) {
+							self.FailProtocol(e)
+							return .Err(e)
 						}
-						self.readPos = decoded.1
+						self.readPos += hdr.totalLen
 						self.CompactReadBuf()
 						if hdr.fin {
 							if hdr.opcode == .Text && !IsValidUtf8Slice(dst.AsSlice()) {
@@ -823,18 +961,11 @@ def Conn {
 						msgOpcode = hdr.opcode
 					} else {
 						// Opcode.Continuation
-						let decoded = match DecodeFrameInto(dst, self.readBuf.AsSlice(), self.readPos, !self.isClient, self.maxFrameBytes) {
-							.Ok(.Some(pair)) => pair
-							.Ok(.None) => {
-								try self.ReadMoreIntoBuf()
-								continue
-							}
-							.Err(e) => {
-								self.FailProtocol(e)
-								return .Err(e)
-							}
+						if let .Err(e) = DecodePayloadFromHeaderInto(dst, self.readBuf.AsSlice(), hdr) {
+							self.FailProtocol(e)
+							return .Err(e)
 						}
-						self.readPos = decoded.1
+						self.readPos += hdr.totalLen
 						self.CompactReadBuf()
 						if hdr.fin {
 							if msgOpcode == .Text && !IsValidUtf8Slice(dst.AsSlice()) {

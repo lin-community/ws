@@ -9,8 +9,9 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 - **Zero dependencies, Pure Lin**: Requires **Lin `>=0.22.0`** with zero external packages (`[pure]`). TLS 1.3 `wss://` delegates directly to `std.tls`, certificate/PEM parsing delegates to `std.crypto`, and SHA-1 (`Sha1Bytes`, `Sha1Hex`) + `Sec-WebSocket-Accept` (`ComputeAcceptKey`) are implemented in pure Lin.
 - **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`, `AcceptUpgradeWithOptions`, `AcceptUpgradeTls`, `AcceptUpgradeTlsWithOptions`, `AcceptHijacked`, `AcceptHijackedWithProtocol`, `AcceptStreamTls`).
 - **Structured Error Handling (`WsError` / `WsErrorKind`)**: All fallible public APIs return typed `! WsError` with `kind: WsErrorKind` (`.InvalidInput`, `.Protocol`, `.LimitExceeded`, `.Timeout`, `.Closed`, `.Tls`, `.Io`) and `message: String`, implementing `Eq` and `ToString` (breaking change from `0.4.x` `! String`).
-- **SIMD-Accelerated Mask XOR**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `core.simd.{U8x32, U8x16}` gated by `core.cpu.Has(...)` (AVX2 32B on x86_64, 4×16B unrolled ASIMD/NEON on ARM64 and SSE4.2 on x86_64) with 8B/4B unaligned word XOR tails, subtraction-form bounds checks, and a safe scalar fallback (`MaskSliceIntoScalar`). Only `src/mask.lin` uses a narrow, bounds-checked `fixed` + `unsafe` block exclusively for `U8x32`/`U8x16.{Load, Store}` (zero FFI, zero `unsafe` public API).
-- **Streaming Wire Frame Codec**: `EncodeFrame`, zero-alloc `DecodeFrameHeader` / `DecodeFrameInto`, single-copy frame headers, and backward-compatible `DecodeFrame` / `DecodeFrameAt` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
+- **SIMD-Accelerated Mask XOR (`@NoGC`)**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `@NoGC` `core.simd.{U8x32, U8x16}` inner loops gated by `core.cpu.Has(...)` (4×32B AVX2 on x86_64, 8×16B unrolled ASIMD/NEON on ARM64 and SSE4.2 on x86_64) with 8B/4B unaligned SWAR word XOR tails (`84–91 GB/s` on Apple M6, `~600×` faster than scalar) and a safe scalar fallback (`MaskSliceIntoScalar`).
+- **SIMD + SWAR RFC 3629 UTF-8 Fast Path**: `IsValidUtf8` / `IsValidUtf8Slice` use a `@NoGC` 4×16B (`64B`) `core.simd.U8x16` ASCII fast path + 8B SWAR tail (`~66 GB/s` on Apple M6, `>60×` faster than scalar), eliminating UTF-8 validation bottlenecks on large `Text` frames.
+- **Streaming Wire Frame Codec & Zero-Copy Vectored I/O**: `EncodeFrame`, zero-alloc `WriteFrameInto` / `EncodeSliceInto` / `DecodeFrameHeader` / `DecodeFrameInto` / `Conn.ReadFrameInto` / `Conn.ReadMessageInto` / `Conn.SendTextSlice`, plus `TcpStream.WriteAllVectored` (`writev(2)`) header+payload coalescing for unmasked server frames and multi-frame `SendPreEncodedBatch` (zero payload copy on Plain TCP). Strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
 - **Fragmentation State Machine (`Assembler`)**: Reassembles multi-frame `Text` and `Binary` messages across `Continuation` frames while allowing interleaved `Ping` / `Pong` / `Close` control frames per RFC 6455 §5.4 and validating RFC 3629 UTF-8 across fragment boundaries.
 - **Unified `Plain | Tls | Hijacked` Transport (`Conn`)**: `Transport{ Plain(net.TcpStream) | Tls(tls.TlsStream) | Hijacked(http.Conn) }` backs `ws://`, `wss://`, and `std.http.ResponseWriter.Hijack()` upgrades (plus `WsCustomTransport`, upgrade extra headers/Early-Data, and zero-alloc relay buffers added in `0.5.1`). Reads append directly into the connection buffer with safe amortized O(1) compaction, and writes stream `Slice[U8]` directly without intermediate copies.
 - **Secure `wss://` defaults**: `Connect` / `ConnectWithOptions` perform `std.tls` TLS 1.3 handshake first, verify certificates and hostnames against system root CAs by default, and reject bad certificates or hostname mismatches without ever falling back to plaintext. Custom CA PEM bundles are supported via `ConnectOptions.rootCaPem`.
@@ -22,14 +23,27 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.5.3"
+"lin-community/ws" = "0.5.4"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.5.3` has **0 dependencies**, requires **Lin `>=0.22.0`**, adds Autobahn RFC 6455 pre-allocation header pre-flight DoS hardening (`Assembler.PreflightHeader`, `Conn.SetMaxFrameBytes` / `SetMaxMessageBytes` / `MaxMessageBytes`, `AcceptOptions.{maxFrameBytes, maxMessageBytes}`), fixes RFC 6455 §5.5 Close `1002` on oversized control frames, and adds single-port `AcceptUpgradeWithOptions` / `AcceptUpgradeTls` helpers.
+`ws@0.5.4` has **0 dependencies**, requires **Lin `>=0.22.0-rc.1`**, and optimizes the full wire data path with `@NoGC` 128B-unrolled SIMD masking (`84–91 GB/s`), `@NoGC` 64B SIMD UTF-8 validation (`66 GB/s`), `writev(2)` zero-copy `WriteAllVectored` header+payload coalescing & batching, `WriteFrameInto` / `SendTextSlice` / `ConnWriter.SendBinarySlice`, single-pass frame header decode in `ReadEvent`/`ReadMessageInto`, and sized `ReadMoreForNeed` reads.
+
+## Benchmarks (Apple M6, `Lin 0.22.0-rc.1 --opt speed`)
+
+| Workload | Before (`0.5.3`) | After (`0.5.4`) | Speedup / Reference |
+|---|---:|---:|---|
+| Mask 64 KiB (`MaskSliceInto`) | 36.13 GB/s (1,813 ns) | **84.68 GB/s (773 ns)** | **2.34×** vs 0.5.3 / **600×** vs scalar / **3.5×** vs Go (`24.16 GB/s`) |
+| Mask 64 KiB (`MaskInPlace`) | 36.76 GB/s (1,782 ns) | **90.82 GB/s (721 ns)** | **2.47×** vs 0.5.3 |
+| Mask 1 MiB (`MaskInPlace`) | 32.38 GB/s (32.4 µs) | **78.84 GB/s (13.3 µs)** | **2.43×** vs 0.5.3 / **2.08×** vs Go (`37.92 GB/s`) |
+| UTF-8 Validate 64 KiB (ASCII) | 1.07 GB/s (61.0 µs) | **63.66 GB/s (1.03 µs)** | **59.3×** vs 0.5.3 |
+| UTF-8 Validate 1 MiB (ASCII) | 1.07 GB/s (973.9 µs) | **66.81 GB/s (15.7 µs)** | **62.1×** vs 0.5.3 |
+| Frame Encode/Decode 64 KiB (masked) | 516 / 515 kops/s | **1,151 / 1,181 kops/s** | **2.23× / 2.29×** (`75–77 GB/s`) |
+| Loopback Echo 64 KiB Text (`ReadEvent`) | 5 kops/s (184.4 µs/rtt, 710 MB/s) | **18 kops/s (53.2 µs/rtt, 2,465 MB/s)** | **3.47×** bidir throughput |
+| Loopback Echo 64 KiB Binary (zero-alloc) | 20 kops/s (49.5 µs/rtt, 2,646 MB/s) | **22 kops/s (44.9 µs/rtt, 2,916 MB/s)** | **+10.2%** (zero-copy `writev` + sized read) |
 
 ## Usage
 
