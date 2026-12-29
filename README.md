@@ -1,16 +1,18 @@
 # ws
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake verifier, fragmentation assembler, and `std.net` / `std.tls` / `std.http` client & server for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **Zero dependencies, Pure Lin**: Requires **Lin `>=0.21.0`** with zero external packages (`[pure]`). TLS 1.3 `wss://` delegates directly to `std.tls`, certificate/PEM parsing delegates to `std.crypto`, and SHA-1 (`Sha1Bytes`, `Sha1Hex`) + `Sec-WebSocket-Accept` (`ComputeAcceptKey`) are implemented in pure Lin.
+- **Zero dependencies, Pure Lin**: Requires **Lin `>=0.22.0`** with zero external packages (`[pure]`). TLS 1.3 `wss://` delegates directly to `std.tls`, certificate/PEM parsing delegates to `std.crypto`, and SHA-1 (`Sha1Bytes`, `Sha1Hex`) + `Sec-WebSocket-Accept` (`ComputeAcceptKey`) are implemented in pure Lin.
 - **RFC 6455 Opening Handshake**: Client key generation (`GenerateClientKey` deterministic/custom-RNG helper and `GenerateClientKeySecure` OS CSPRNG key), HTTP/1.1 upgrade builder (`BuildClientHandshake`), server `101 Switching Protocols` response validator (`ValidateServerHandshake`), and `std.http.Request` server upgraders (`UpgradeRequest`, `UpgradeRequestWithProtocol`, `AcceptUpgrade`, `AcceptHijacked`, `AcceptHijackedWithProtocol`, `AcceptStreamTls`).
 - **Structured Error Handling (`WsError` / `WsErrorKind`)**: All fallible public APIs return typed `! WsError` with `kind: WsErrorKind` (`.InvalidInput`, `.Protocol`, `.LimitExceeded`, `.Timeout`, `.Closed`, `.Tls`, `.Io`) and `message: String`, implementing `Eq` and `ToString` (breaking change from `0.4.x` `! String`).
-- **SIMD-Accelerated Mask XOR**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `core.simd.{U8x32, U8x16}` gated by `core.cpu.Has(...)` (AVX2 on x86_64, ASIMD/NEON on ARM64, SSE4.2 on x86_64) with a safe scalar fallback (`MaskSliceIntoScalar`). Only `src/mask.lin` uses a narrow, bounds-checked `fixed` + `unsafe` block exclusively for `U8x32`/`U8x16.{Load, Store}` (zero FFI, zero `unsafe` public API).
-- **Streaming Wire Frame Codec**: `EncodeFrame`, zero-alloc `DecodeFrameHeader` / `DecodeFrameInto`, and backward-compatible `DecodeFrame` / `DecodeFrameAt` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
+- **SIMD-Accelerated Mask XOR**: `MaskSliceInto`, `MaskInto`, `MaskSlice`, and in-place `MaskInPlace` use `core.simd.{U8x32, U8x16}` gated by `core.cpu.Has(...)` (AVX2 32B on x86_64, 4×16B unrolled ASIMD/NEON on ARM64 and SSE4.2 on x86_64) with 8B/4B unaligned word XOR tails, subtraction-form bounds checks, and a safe scalar fallback (`MaskSliceIntoScalar`). Only `src/mask.lin` uses a narrow, bounds-checked `fixed` + `unsafe` block exclusively for `U8x32`/`U8x16.{Load, Store}` (zero FFI, zero `unsafe` public API).
+- **Streaming Wire Frame Codec**: `EncodeFrame`, zero-alloc `DecodeFrameHeader` / `DecodeFrameInto`, single-copy frame headers, and backward-compatible `DecodeFrame` / `DecodeFrameAt` supporting 7-bit, 16-bit (`126`), and 64-bit (`127`) payload lengths and strict RFC 6455 protocol enforcement (RSV1..3 bits, minimal length encodings, masking direction, control-frame invariants, and wire `CloseCode` validation).
 - **Fragmentation State Machine (`Assembler`)**: Reassembles multi-frame `Text` and `Binary` messages across `Continuation` frames while allowing interleaved `Ping` / `Pong` / `Close` control frames per RFC 6455 §5.4 and validating RFC 3629 UTF-8 across fragment boundaries.
-- **Unified `Plain | Tls | Hijacked` Transport (`Conn`)**: `Transport{ Plain(net.TcpStream) | Tls(tls.TlsStream) | Hijacked(http.Conn) }` backs `ws://`, `wss://`, and `std.http.ResponseWriter.Hijack()` upgrades. Reads append directly into the connection buffer with safe amortized O(1) compaction, and writes stream `Slice[U8]` directly without intermediate copies.
+- **Unified `Plain | Tls | Hijacked` Transport (`Conn`)**: `Transport{ Plain(net.TcpStream) | Tls(tls.TlsStream) | Hijacked(http.Conn) }` backs `ws://`, `wss://`, and `std.http.ResponseWriter.Hijack()` upgrades (plus `WsCustomTransport`, upgrade extra headers/Early-Data, and zero-alloc relay buffers added in `0.5.1`). Reads append directly into the connection buffer with safe amortized O(1) compaction, and writes stream `Slice[U8]` directly without intermediate copies.
 - **Secure `wss://` defaults**: `Connect` / `ConnectWithOptions` perform `std.tls` TLS 1.3 handshake first, verify certificates and hostnames against system root CAs by default, and reject bad certificates or hostname mismatches without ever falling back to plaintext. Custom CA PEM bundles are supported via `ConnectOptions.rootCaPem`.
 - **`std.http.Server` Hijack Support**: `AcceptHijacked(conn, req, leftover)` and `AcceptHijackedWithProtocol(conn, req, leftover, subprotocol)` accept a `std.http.Conn` transferred out of `std.http.ResponseWriter.Hijack()` (plain HTTP or HTTPS).
 - **Zero-Alloc Encoding & Broadcast Primitives**: `EncodeSliceInto`, `EncodeFrameInto`, and `EncodeServerFrameInto` append RFC 6455 wire frames directly into a caller-provided `List[U8]`. Server connections can broadcast pre-encoded unmasked frames with `SendPreEncoded`, `SendPreEncodedBytes`, or `SendPreEncodedBatch`.
@@ -20,14 +22,14 @@ Pure-Lin, zero-dependency RFC 6455 WebSocket wire frame codec, opening handshake
 
 ```toml
 [dependencies]
-"lin-community/ws" = "0.5.0"
+"lin-community/ws" = "0.5.2"
 ```
 
 ```bash
 lin fetch
 ```
 
-`ws@0.5.0` has **0 dependencies** and requires **Lin `>=0.21.0`**.
+`ws@0.5.2` has **0 dependencies**, migrates `std.tls`/`std.http`/`std.net`/`std.rand` to Lin `0.22` APIs, and requires **Lin `>=0.22.0`**.
 
 ## Usage
 
