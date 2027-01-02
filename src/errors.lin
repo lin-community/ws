@@ -70,6 +70,7 @@ pub struct WsError {
 
 def WsError {
 	/// Creates a new `WsError` with an explicit `kind` and human-readable `message`.
+	@Cold
 	pub fun New(kind: WsErrorKind, message: String) -> WsError {
 		WsError{ kind: kind; message: message }
 	}

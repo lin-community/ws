@@ -403,5 +403,3 @@ fun IsValidUtf8Slice(bytes: Slice[U8]) -> Bool {
 pub fun IsValidUtf8(bytes: List[U8]) -> Bool {
 	IsValidUtf8Slice(bytes.AsSlice())
 }
-
-/// Appends `src[start..start+count]` XOR-masked with `maskKey` into `dst`.

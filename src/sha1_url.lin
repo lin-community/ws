@@ -1,0 +1,245 @@
+//! Pure-Lin FIPS 180-4 SHA-1 and RFC 6455 §3 `ws://`/`wss://` URL parser.
+
+import std.encoding
+
+// --- Pure-Lin FIPS 180-4 SHA-1 ---
+
+@Inline
+@NoGC
+fun Sha1Rotl32(x: U64, n: U64) -> U64 {
+	let v = x & (0xFFFFFFFF as U64)
+	((v << n) | (v >> (32 as U64 - n))) & (0xFFFFFFFF as U64)
+}
+
+fun Sha1PaddedByte(data: String, msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
+	if idx < msgLen {
+		return data.ByteAt(idx)
+	}
+	if idx == msgLen {
+		return 0x80 as U8
+	}
+	if idx >= totalBytes - 8 {
+		let shift = ((totalBytes - 1 - idx) * 8) as U64
+		return ((bitLen >> shift) & (0xFF as U64)) as U8
+	}
+	0 as U8
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of arbitrary-length `data`.
+pub fun Sha1Bytes(data: String) -> List[U8] {
+	let msgLen = data.Len()
+	let bitLen = msgLen as U64 * 8 as U64
+	let numBlocks = (msgLen + 72) / 64
+	let totalBytes = numBlocks * 64
+	let mask32 = 0xFFFFFFFF as U64
+
+	var words = Array[U64, 80].Zero()
+	var h0: U64 = 0x67452301 as U64
+	var h1: U64 = 0xEFCDAB89 as U64
+	var h2: U64 = 0x98BADCFE as U64
+	var h3: U64 = 0x10325476 as U64
+	var h4: U64 = 0xC3D2E1F0 as U64
+
+	var blk = 0
+	for blk < numBlocks {
+		let base = blk * 64
+		var t = 0
+		for t < 16 {
+			let off = base + t * 4
+			let b0 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off) as U64
+			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
+			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
+			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
+			words[t] = (b0 << (24 as U64)) | (b1 << (16 as U64)) | (b2 << (8 as U64)) | b3
+			t += 1
+		}
+		for t < 80 {
+			let x = words[t - 3] ^ words[t - 8] ^ words[t - 14] ^ words[t - 16]
+			words[t] = Sha1Rotl32(x, 1 as U64)
+			t += 1
+		}
+
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+
+		var i = 0
+		for i < 80 {
+			var f: U64 = 0 as U64
+			var k: U64 = 0 as U64
+			if i < 20 {
+				f = (b & c) | ((b ^ mask32) & d)
+				k = 0x5A827999 as U64
+			} else if i < 40 {
+				f = b ^ c ^ d
+				k = 0x6ED9EBA1 as U64
+			} else if i < 60 {
+				f = (b & c) | (b & d) | (c & d)
+				k = 0x8F1BBCDC as U64
+			} else {
+				f = b ^ c ^ d
+				k = 0xCA62C1D6 as U64
+			}
+			let next = Sha1Rotl32(a, 5 as U64) + f + e + k + words[i] & mask32
+			e = d
+			d = c
+			c = Sha1Rotl32(b, 30 as U64)
+			b = a
+			a = next
+			i += 1
+		}
+
+		h0 = h0 + a & mask32
+		h1 = h1 + b & mask32
+		h2 = h2 + c & mask32
+		h3 = h3 + d & mask32
+		h4 = h4 + e & mask32
+		blk += 1
+	}
+
+	let out: List[U8] = List[U8].WithCapacity(20)
+	var hs = Array[U64, 5].Zero()
+	hs[0] = h0
+	hs[1] = h1
+	hs[2] = h2
+	hs[3] = h3
+	hs[4] = h4
+	var wi = 0
+	for wi < 5 {
+		let w = hs[wi]
+		out.Push(((w >> (24 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((w >> (16 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((w >> (8 as U64)) & (0xFF as U64)) as U8)
+		out.Push((w & (0xFF as U64)) as U8)
+		wi += 1
+	}
+	out
+}
+
+/// Computes the lowercase hexadecimal SHA-1 digest of `data`.
+pub fun Sha1Hex(data: String) -> String {
+	encoding.HexEncode(Sha1Bytes(data).AsSlice())
+}
+
+// --- RFC 6455 §3 WebSocket URL Parser ---
+
+/// Parsed WebSocket endpoint URL (`ws://` or `wss://`).
+pub struct WsUrl {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub path: String
+	pub hostHeader: String
+}
+
+/// Parses a `ws://` or `wss://` URI per RFC 6455 §3 (rejecting `#fragment` components).
+pub fun ParseWsUrl(wsUrl: String) -> WsUrl ! WsError {
+	let u = wsUrl.Trim()
+	if u.IndexOf("#") ?? -1 >= 0 {
+		return .Err(WsError.New(.InvalidInput, "ws: fragment identifiers (#) are forbidden in WebSocket URIs (RFC 6455 §3)"))
+	}
+	var scheme = ""
+	var rest = ""
+	var defaultPort: I64 = 80
+	let lower = u.ToAsciiLower()
+	if lower.StartsWith("ws://") {
+		scheme = "ws"
+		rest = u.Slice(5, u.Len())
+		defaultPort = 80
+	} else if lower.StartsWith("wss://") {
+		scheme = "wss"
+		rest = u.Slice(6, u.Len())
+		defaultPort = 443
+	} else {
+		return .Err(WsError.New(.InvalidInput, "ws: unsupported URL scheme (expected ws:// or wss://)"))
+	}
+
+	var splitIdx = rest.Len()
+	var i = 0
+	for i < rest.Len() {
+		let c = rest.ByteAt(i)
+		if c == b'/' || c == b'?' {
+			splitIdx = i
+			break
+		}
+		i += 1
+	}
+
+	let authority = rest.Slice(0, splitIdx)
+	if authority.Len() == 0 {
+		return .Err(WsError.New(.InvalidInput, "ws: empty host in WebSocket URL"))
+	}
+	let rawTail = if splitIdx < rest.Len() {
+		rest.Slice(splitIdx, rest.Len())
+	} else {
+		"/"
+	}
+	let reqPath = if rawTail.StartsWith("/") {
+		rawTail
+	} else {
+		"/" + rawTail
+	}
+
+	var host = ""
+	var port: I64 = defaultPort
+	var explicitPort = false
+
+	if authority.StartsWith("[") {
+		let closeBracket = authority.IndexOf("]") ?? -1
+		if closeBracket <= 1 {
+			return .Err(WsError.New(.InvalidInput, "ws: malformed bracketed IPv6 host in WebSocket URL"))
+		}
+		host = authority.Slice(1, closeBracket)
+		if closeBracket + 1 < authority.Len() {
+			if authority.ByteAt(closeBracket + 1) != b':' {
+				return .Err(WsError.New(.InvalidInput, "ws: invalid authority suffix after IPv6 host"))
+			}
+			let portStr = authority.Slice(closeBracket + 2, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err(WsError.New(.InvalidInput, "ws: invalid port in WebSocket URL"))
+			}
+			explicitPort = true
+		}
+	} else {
+		let colon = authority.IndexOf(":") ?? -1
+		if colon >= 0 {
+			host = authority.Slice(0, colon)
+			let portStr = authority.Slice(colon + 1, authority.Len())
+			port = match I64.Parse(portStr) {
+				.Some(p) => p
+				.None => return .Err(WsError.New(.InvalidInput, "ws: invalid port in WebSocket URL"))
+			}
+			explicitPort = true
+		} else {
+			host = authority
+		}
+	}
+
+	if host.Len() == 0 {
+		return .Err(WsError.New(.InvalidInput, "ws: empty host in WebSocket URL"))
+	}
+	if port <= 0 || port > 65535 {
+		return .Err(WsError.New(.InvalidInput, "ws: port out of range (1..65535)"))
+	}
+
+	let fmtHost = if host.IndexOf(":") ?? -1 >= 0 {
+		"[" + host + "]"
+	} else {
+		host
+	}
+	let hostHeader = if explicitPort && port != defaultPort {
+		fmtHost + ":" + port.ToString()
+	} else {
+		fmtHost
+	}
+	.Ok(WsUrl{
+		scheme: scheme
+		host: host
+		port: port
+		path: reqPath
+		hostHeader: hostHeader
+	})
+}

@@ -46,9 +46,10 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
-      - name: Pure-Lin boundary check
+      - name: Pure-Lin, SAFETY & <=600L non-test source gate
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -56,9 +57,36 @@ jobs:
             echo "::error::pure package contains FFI/external dependencies"
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          miss = []
+          too_long = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              if len(lines) > 600:
+                  too_long.append(f"{p.as_posix()}: {len(lines)} > 600")
+              for i, ln in enumerate(lines):
+                  code = ln.split("//", 1)[0]
+                  if re.search(r'\bunsafe\b', code):
+                      ctx = "\n".join(lines[max(0, i-3):i+1])
+                      if "SAFETY:" not in ctx:
+                          miss.append(f"{p.as_posix()}:{i+1}: {ln.strip()}")
+          if too_long:
+              print("::error::non-test .lin file exceeds 600L:\n" + "\n".join(too_long), file=sys.stderr)
+              sys.exit(1)
+          if miss:
+              print("::error::unsafe missing SAFETY comment:\n" + "\n".join(miss), file=sys.stderr)
+              sys.exit(1)
+          print("Pure-Lin, SAFETY & <=600L non-test gate passed.")
+          PY
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed .
 
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
